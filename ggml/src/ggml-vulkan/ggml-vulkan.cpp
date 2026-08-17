@@ -10892,6 +10892,20 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
             const uint32_t batch = src1->ne[is_2D ? 3 : 2];
 
             const uint32_t CHW = IC * KH * KW;
+            if (!is_2D) {
+                // 1D path: the shader runs one thread per destination element
+                // (im2col_1d). The workgroup size is the device subgroup size
+                // (not 512), so the thread count needed is ceil(N/subgroup).
+                // elements[0] is an element count along X (divided by wg_denom
+                // 512 later to get the workgroup count).
+                const uint64_t N = (uint64_t) CHW * OW * OH * batch;
+                const uint64_t sub = ctx->device->subgroup_size;
+                const uint64_t wg = (N + sub - 1) / sub;
+                const uint32_t wx = std::min<uint64_t>(wg, ctx->device->properties.limits.maxComputeWorkGroupCount[0]);
+                const uint32_t wy = std::min<uint64_t>((wg + wx - 1) / wx, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+                elements = { wx * 512, wy, 1 };
+                break;
+            }
             // Cap X workgroups to limit concurrent IC channel reads.
             // The shader loops over X to cover the full CHW dimension.
             // AMD prefers a lower limit

@@ -125,7 +125,52 @@ void im2col(const uint ow, const uint z_idx) {
     } while (wg_x * 512 < p.CHW);
 }
 
+// 1D path (KH == 1): one thread per destination element, full occupancy.
+// The generic path below launches 512-thread workgroups over the CHW dimension,
+// leaving 512-CHW lanes idle (e.g. 505/512 for depthwise K=7), which made 1D
+// im2col the second-largest VAE cost. Output is element-identical.
+void im2col_1d() {
+    const uint gid = gl_GlobalInvocationID.z * (gl_NumWorkGroups.y * gl_NumWorkGroups.x * gl_WorkGroupSize.x)
+                   + gl_GlobalInvocationID.y * (gl_NumWorkGroups.x * gl_WorkGroupSize.x)
+                   + gl_GlobalInvocationID.x;
+    const uint chw_idx = gid % p.CHW;
+    const uint rem     = gid / p.CHW;
+    const uint z_idx   = rem % p.OH_batch;
+    const uint ow      = rem / p.OH_batch;
+    if (ow >= p.OW) return;
+
+    const uint oh = z_idx % p.OH;
+    const uint batch_idx = z_idx / p.OH;
+    const uint src_batch = batch_idx * p.batch_offset;
+    const uint dst_row = ((batch_idx * p.OH + oh) * p.OW + ow) * p.CHW;
+
+    const uint KHKW = p.KH * p.KW;
+    const uint ic   = chw_idx / KHKW;
+    const uint krem = chw_idx % KHKW;
+    const uint ky   = krem / p.KW;
+    const uint kx   = krem % p.KW;
+
+    const int base_iw = int(ow * p.s0) - p.p0;
+    const int base_ih = int(oh * p.s1) - p.p1;
+    const int iiw = base_iw + int(kx * p.d0);
+    const int iih = base_ih + int(ky * p.d1);
+
+    A_TYPE val = A_TYPE(0);
+    if (uint(iih) < p.IH && uint(iiw) < p.IW) {
+        val = data_a[src_batch + ic * p.offset_delta + uint(iih) * p.IW + uint(iiw)];
+    }
+#if BDA
+    D_ptr(p.dst_addr + D_SIZE * (dst_row + chw_idx)).d = D_TYPE(val);
+#else
+    data_d[dst_row + chw_idx] = D_TYPE(val);
+#endif
+}
+
 void main() {
+    if (p.KH == 1 && p.IH == 1) {
+        im2col_1d();
+        return;
+    }
     uint ow = gl_GlobalInvocationID.y;
     while (ow < p.OW) {
         uint z = gl_GlobalInvocationID.z;
