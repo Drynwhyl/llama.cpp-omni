@@ -1805,6 +1805,7 @@ struct vk_graph_prof_agg {
     uint64_t n_submits = 0;
     uint64_t n_nodes = 0;
     uint64_t n_graphs = 0;
+    std::unordered_map<std::string, uint64_t> fusion_count;   // Phase 5a: dispatch-census
 };
 
 class vk_perf_logger {
@@ -15913,6 +15914,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
 
     uint64_t t_loop_start = 0;
     uint64_t last_raw = 0, last_waw = 0, last_war = 0, last_oth = 0;
+    std::unordered_map<std::string, uint64_t> graph_fusions;   // Phase 5a: per-graph dispatch census
     if (vk_graph_prof_enabled) {
         t_loop_start = ggml_time_us();
         tl_sync_us = tl_n_syncs = tl_submit_us = tl_n_submits = 0;
@@ -16179,6 +16181,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             submit_count++;
         }
         i += ctx->num_additional_fused_ops;
+        if (vk_graph_prof_enabled) {
+            ctx->graph_prof.fusion_count[fusion_string ? fusion_string : "RAW"]++;
+            graph_fusions[fusion_string ? fusion_string : "RAW"]++;
+        }
         ctx->num_additional_fused_ops = 0;
         ctx->fused_ops_write_mask = 0;
     }
@@ -16220,6 +16226,24 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                       << " submit=" << tl_submit_us << "us (" << (100.0 * tl_submit_us) / loop_us << "%)"
                       << " n_submits=" << tl_n_submits
                       << std::endl;
+            if (cgraph->n_nodes >= 800) {
+                // Phase 5a: per-op census of large graphs (DiT decode graphs)
+                std::unordered_map<int, uint64_t> op_hist;
+                for (int j = 0; j < cgraph->n_nodes; j++) {
+                    op_hist[cgraph->nodes[j]->op]++;
+                }
+                std::cerr << "graph_prof OPS:";
+                for (const auto & kv : op_hist) {
+                    if (kv.second >= 5) {
+                        std::cerr << " " << ggml_op_name(static_cast<ggml_op>(kv.first)) << "=" << kv.second;
+                    }
+                }
+                std::cerr << " | DISPATCHES:";
+                for (const auto & kv : graph_fusions) {
+                    std::cerr << " " << (kv.first.empty() ? "RAW" : kv.first) << "=" << kv.second;
+                }
+                std::cerr << std::endl;
+            }
         }
     }
 
