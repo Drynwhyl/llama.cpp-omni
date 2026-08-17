@@ -59,17 +59,25 @@ struct MiniCPMLM {
      * Decode step: feed a single embedding token into the model.
      * Appends one position to the KV cache.
      *
-     * @param embd   Float embedding [n_embd]
-     * @param n_past Current KV cache position
+     * The embedding is supplied as a device tensor (any backend) — it is read
+     * into the persistent host staging buffer `batch.embd`, optionally scaled
+     * in place (v /= embedding_scale, identical op order to the former CPU-side
+     * scaling loop), and handed to llama_decode, which uploads it as usual.
+     *
+     * @param embd             Device tensor [n_embd] F32
+     * @param n_past           Current KV cache position
+     * @param embedding_scale  Optional scale divisor applied on the staging buffer
      * @return true on success
      */
-    bool decode_step(const float * embd, int n_past);
+    bool decode_step(ggml_tensor * embd, int n_past, float embedding_scale = 0.0f);
 
     /**
-     * Get the hidden state of the last output token.
-     * Returns [n_embd] vector.
+     * Get the hidden state of the last output token into a device tensor.
+     *
+     * @param dst Device tensor [n_embd] F32 (filled on the backend it belongs to)
+     * @return true on success
      */
-    std::vector<float> get_last_hidden() const;
+    bool get_last_hidden(ggml_tensor * dst) const;
 
     /**
      * Get hidden states for all output tokens at the last layer.

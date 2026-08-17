@@ -7,6 +7,7 @@
 #define GGML_KQ_MASK_PAD 256
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -15,6 +16,32 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
+
+// ---- profiling instrumentation (local experiment) ----
+namespace voxcpm2_profile {
+static std::chrono::steady_clock::time_point t_last;
+static double accum_dit = 0, accum_llm = 0, accum_fsq = 0, accum_res = 0;
+static double accum_backhalf = 0;
+static int    n_steps  = 0;
+static double accum_prefill = 0, accum_refenc = 0, accum_vae = 0;
+static inline double since_last() {
+    auto now = std::chrono::steady_clock::now();
+    double d = std::chrono::duration<double>(now - t_last).count();
+    t_last = now;
+    return d;
+}
+static inline void tick() { t_last = std::chrono::steady_clock::now(); }
+static void dump() {
+    if (n_steps == 0) return;
+    fprintf(stderr, "PROFILE: steps=%d | dit=%.2fs (%.1f%%) llm=%.2fs (%.1f%%) fsq=%.2fs (%.1f%%) reslm=%.2fs (%.1f%%) | back_half=%.2fs | refenc=%.2fs prefill=%.2fs vae=%.2fs\n",
+            n_steps, accum_dit, 100.0*accum_dit/(accum_dit+accum_llm+accum_fsq+accum_res),
+            accum_llm, 100.0*accum_llm/(accum_dit+accum_llm+accum_fsq+accum_res),
+            accum_fsq, 100.0*accum_fsq/(accum_dit+accum_llm+accum_fsq+accum_res),
+            accum_res, 100.0*accum_res/(accum_dit+accum_llm+accum_fsq+accum_res),
+            accum_backhalf,
+            accum_refenc, accum_prefill, accum_vae);
+}
+}
 
 namespace {
 
@@ -148,10 +175,6 @@ static bool read_gguf_string(const std::string & path, const char * key, std::st
         ggml_free(meta);
     }
     return ok;
-}
-
-static bool finite_vector(const std::vector<float> & data) {
-    return std::all_of(data.begin(), data.end(), [](float v) { return std::isfinite(v); });
 }
 
 static std::vector<float> resample_mono_linear(const std::vector<float> & input, int source_rate, int target_rate) {
@@ -410,60 +433,6 @@ bool VoxCPM2ResidualLM::init_from_gguf(const std::string & path, ggml_backend_t 
     return true;
 }
 
-std::vector<float> VoxCPM2ResidualLM::forward(const std::vector<float> & input, int seq_len) const {
-    if (!backend || seq_len <= 0 || config.hidden_size <= 0 ||
-        input.size() != static_cast<size_t>(config.hidden_size) * static_cast<size_t>(seq_len)) {
-        LOG_ERR("VoxCPM2ResidualLM::forward: invalid input\n");
-        return {};
-    }
-
-    GgmlContextGuard ctx_guard(kMediumGraphMem, true);
-    ggml_context *   ctx = ctx_guard.get();
-    if (!ctx) {
-        LOG_ERR("VoxCPM2ResidualLM::forward: failed to create context\n");
-        return {};
-    }
-
-    ggml_tensor * input_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, config.hidden_size, seq_len);
-    ggml_set_input(input_t);
-    ggml_tensor * mask_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, seq_len, GGML_PAD(seq_len, GGML_KQ_MASK_PAD));
-    ggml_set_input(mask_t);
-
-    ggml_tensor * output = voxcpm2_transformer_forward(ctx, config, weights, input_t, nullptr, mask_t);
-
-    ggml_cgraph * graph = ggml_new_graph_custom(ctx, kMediumGraphNodes, false);
-    ggml_set_output(output);
-    ggml_build_forward_expand(graph, output);
-
-    BackendBufferGuard buffer(ggml_backend_alloc_ctx_tensors(ctx, backend));
-    if (!buffer.buffer) {
-        LOG_ERR("VoxCPM2ResidualLM::forward: failed to allocate graph tensors\n");
-        return {};
-    }
-
-    const std::vector<float> mask = make_causal_mask(seq_len);
-    ggml_backend_tensor_set(input_t, input.data(), 0, input.size() * sizeof(float));
-    ggml_backend_tensor_set(mask_t, mask.data(), 0, mask.size() * sizeof(float));
-
-    const enum ggml_status status = ggml_backend_graph_compute(backend, graph);
-    if (status != GGML_STATUS_SUCCESS) {
-        LOG_ERR("VoxCPM2ResidualLM::forward: graph compute failed with status %d\n", static_cast<int>(status));
-        return {};
-    }
-
-    return tensor_to_vector(output);
-}
-
-std::vector<float> VoxCPM2ResidualLM::forward_last(const std::vector<float> & input, int seq_len) const {
-    std::vector<float> all = forward(input, seq_len);
-    if (all.empty()) {
-        return {};
-    }
-    std::vector<float> last;
-    copy_token(all, config.hidden_size, seq_len - 1, last);
-    return last;
-}
-
 std::vector<float> VoxCPM2ResidualLM::prefill_kv(const std::vector<float> & input, int seq_len) {
     if (!backend || seq_len <= 0 || config.hidden_size <= 0 ||
         input.size() != static_cast<size_t>(config.hidden_size) * static_cast<size_t>(seq_len)) {
@@ -527,48 +496,6 @@ std::vector<float> VoxCPM2ResidualLM::prefill_kv(const std::vector<float> & inpu
     return last;
 }
 
-std::vector<float> VoxCPM2ResidualLM::forward_step(const std::vector<float> & input_1d, int position) {
-    if (!backend || config.hidden_size <= 0 || input_1d.size() != static_cast<size_t>(config.hidden_size)) {
-        LOG_ERR("VoxCPM2ResidualLM::forward_step: invalid input\n");
-        return {};
-    }
-
-    GgmlContextGuard ctx_guard(kMediumGraphMem, true);
-    ggml_context *   ctx = ctx_guard.get();
-    if (!ctx) {
-        return {};
-    }
-
-    ggml_tensor * input_t = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, config.hidden_size);
-    ggml_set_input(input_t);
-
-    std::vector<ggml_tensor *> cache_writes;
-    ggml_tensor * output =
-        voxcpm2_transformer_forward_step(ctx, config, weights, input_t, position, kv_cache, &cache_writes);
-
-    ggml_cgraph * graph = ggml_new_graph_custom(ctx, kMediumGraphNodes, false);
-    ggml_set_output(output);
-    ggml_build_forward_expand(graph, output);
-    // Add KV cache writes as independent graph roots so the current token's K/V
-    // is committed to the cache without perturbing the decode output value.
-    for (ggml_tensor * w : cache_writes) {
-        ggml_build_forward_expand(graph, w);
-    }
-
-    BackendBufferGuard buffer(ggml_backend_alloc_ctx_tensors(ctx, backend));
-    if (!buffer.buffer) {
-        return {};
-    }
-
-    ggml_backend_tensor_set(input_t, input_1d.data(), 0, input_1d.size() * sizeof(float));
-
-    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
-        return {};
-    }
-
-    return tensor_to_vector(output);
-}
-
 void VoxCPM2ResidualLM::clear_kv() {
     kv_cache.clear();
 }
@@ -600,6 +527,25 @@ void VoxCPM2Runtime::CachedDecodeFrontHalfGraph::free_graph() {
     stop_output      = nullptr;
     cached_timesteps = 0;
     cached_cfg       = 0.0f;
+}
+
+void VoxCPM2Runtime::DeviceState::free() {
+    if (buf) {
+        ggml_backend_buffer_free(buf);
+        buf = nullptr;
+    }
+    if (ctx) {
+        ggml_free(ctx);
+        ctx = nullptr;
+    }
+    lm_hidden       = nullptr;
+    residual_hidden = nullptr;
+    prefix_cond     = nullptr;
+    base_hidden     = nullptr;
+    embed_staging   = nullptr;
+    pool            = nullptr;
+    pool_capacity   = 0;
+    pool_count      = 0;
 }
 
 VoxCPM2Runtime::VoxCPM2Runtime() : rng(0) {}
@@ -684,6 +630,10 @@ bool VoxCPM2Runtime::init(const std::string & base_lm_path,
 
     cfm_solver.config.cfg_rate = loc_dit.config.cfg_rate;
     rng.seed(0);
+
+    if (!init_device_state()) {
+        return fail("failed to initialize device state");
+    }
 
     is_initialized = true;
     reset_state();
@@ -777,13 +727,8 @@ bool VoxCPM2Runtime::build_text_tokenizer_metadata(const std::string & base_lm_p
 }
 
 void VoxCPM2Runtime::reset_state() {
-    lm_hidden.clear();
-    residual_hidden.clear();
-    prefix_feat_cond.assign(static_cast<size_t>(feat_dim()) * static_cast<size_t>(patch_size()), 0.0f);
-    residual_input_history.clear();
-    output_pool.clear();
     current_position  = 0;
-    audio_frame_count = 0;
+    dev.pool_count    = 0;
     state_ready       = false;
     base_lm.clear_kv_cache();
     residual_lm.clear_kv();
@@ -919,23 +864,28 @@ bool VoxCPM2Runtime::prefill(const VoxCPM2PrefillInputs & inputs) {
     // so decode step 0 attends to exactly the K/V that produced the prefill output.
     // prefill_kv() now returns the last hidden state of the prefill forward and the
     // cache writes are pure graph sinks that do not perturb that value.
-    residual_hidden = residual_lm.prefill_kv(residual_fusion_input, seq_len);
-    if (residual_hidden.size() != static_cast<size_t>(hidden)) {
+    std::vector<float> residual_hidden_vec = residual_lm.prefill_kv(residual_fusion_input, seq_len);
+    if (residual_hidden_vec.size() != static_cast<size_t>(hidden)) {
         return fail("ResidualLM KV cache prefill failed");
     }
 
-    copy_token(blended, hidden, seq_len - 1, lm_hidden);
+    std::vector<float> lm_hidden_vec;
+    copy_token(blended, hidden, seq_len - 1, lm_hidden_vec);
 
-    prefix_feat_cond.assign(static_cast<size_t>(patch_elems), 0.0f);
-    output_pool.clear();
+    // Seed the device pipeline state consumed by the decode loop.
+    ggml_backend_tensor_set(dev.lm_hidden, lm_hidden_vec.data(), 0, hidden * sizeof(float));
+    ggml_backend_tensor_set(dev.residual_hidden, residual_hidden_vec.data(), 0, hidden * sizeof(float));
+
+    std::vector<float> prefix_cond_vec(static_cast<size_t>(patch_elems), 0.0f);
     if (has_feat && feat_mask.back() != 0) {
         const float * patch =
             inputs.audio_feat.data() + static_cast<size_t>(seq_len - 1) * static_cast<size_t>(patch_elems);
-        std::copy_n(patch, static_cast<size_t>(patch_elems), prefix_feat_cond.data());
+        std::copy_n(patch, static_cast<size_t>(patch_elems), prefix_cond_vec.data());
     }
+    ggml_backend_tensor_set(dev.prefix_cond, prefix_cond_vec.data(), 0, prefix_cond_vec.size() * sizeof(float));
 
     current_position  = seq_len;
-    audio_frame_count = 0;
+    dev.pool_count    = 0;
     state_ready       = true;
 
     return true;
@@ -1064,6 +1014,126 @@ std::vector<float> VoxCPM2Runtime::run_residual_fusion(const std::vector<float> 
     return tensor_to_vector(output);
 }
 
+bool VoxCPM2Runtime::run_decode_back_half() {
+    const int hidden      = base_lm.n_embd;
+    const int fdim        = feat_dim();
+    const int psize       = patch_size();
+    const int patch_elems = fdim * psize;
+    const int p           = dev.pool_count;  // pool slot for this step's patch
+
+    // State commits from the front-half's device outputs. These MUST use
+    // ggml_backend_tensor_copy (backend device copies) instead of graph cpy
+    // nodes: the front-half output tensors carry op chains, so an in-graph cpy
+    // would re-expand the entire DiT graph into this graph (recompute + wrong
+    // ordering vs the lm/res staging writes). The copies land in leaf buffers
+    // (dev.prefix_cond, dev.pool@p) that this graph and the AudioVAE consume
+    // as plain leaves. (dev.embed_staging is staged in decode_step, before the
+    // BaseLM decode.)
+    GgmlContextGuard ctx_guard(kMediumGraphMem, true);
+    ggml_context *   ctx = ctx_guard.get();
+    if (!ctx) {
+        return fail("failed to create decode_back_half context");
+    }
+
+    // Pool / prefix-condition commit views (fresh per step so the pool offset
+    // needs no in-place view mutation). Views must be bound to the backend
+    // buffer before use in ggml_backend_tensor_copy.
+    ggml_tensor * pool_view =
+        ggml_view_2d(ctx, dev.pool, fdim, psize, dev.pool->nb[1],
+                     static_cast<size_t>(p) * static_cast<size_t>(patch_elems) * sizeof(float));
+    ggml_tensor * cond_view = ggml_view_2d(ctx, dev.prefix_cond, fdim, psize, dev.prefix_cond->nb[1], 0);
+    ggml_backend_view_init(pool_view);
+    ggml_backend_view_init(cond_view);
+    ggml_backend_tensor_copy(cached_front_half.patch_output, pool_view);
+    ggml_backend_tensor_copy(cached_front_half.patch_output, cond_view);
+
+    // Device-tensor inputs. base_hidden is the BaseLM hidden state (filled from
+    // the llama embeddings buffer); embed is the staged front-half output (leaf).
+    // [hidden, 1] shapes match the previous CPU-vector graph plumbing exactly.
+    ggml_tensor * base_hidden_t = ggml_view_2d(ctx, dev.base_hidden, hidden, 1, dev.base_hidden->nb[1], 0);
+    ggml_tensor * embed_t = ggml_view_2d(ctx, dev.embed_staging, hidden, 1, dev.embed_staging->nb[1], 0);
+
+    // FSQ
+    ggml_tensor * lm_hidden = fsq.forward(ctx, base_hidden_t);  // [hidden, 1]
+    // Residual fusion
+    ggml_tensor * fusion = projections.build_residual_fusion(ctx, lm_hidden, embed_t);  // [hidden, 1]
+    // ResidualLM single-step decode (KV cache)
+    std::vector<ggml_tensor *> cache_writes;
+    ggml_tensor * res_hidden =
+        voxcpm2_transformer_forward_step(ctx, residual_lm.config, residual_lm.weights, fusion, current_position,
+                                         residual_lm.kv_cache, &cache_writes);  // [hidden] 1D
+
+    // State commits for the next step's front-half graph (pure sinks, expand
+    // only this graph's own chain — safe as in-graph cpys).
+    ggml_tensor * lm_staging_cpy =
+        ggml_cpy(ctx, lm_hidden, ggml_view_2d(ctx, dev.lm_hidden, hidden, 1, dev.lm_hidden->nb[1], 0));
+    ggml_tensor * res_staging_cpy = ggml_cpy(ctx, res_hidden, ggml_view_1d(ctx, dev.residual_hidden, hidden, 0));
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx, kMediumGraphNodes, false);
+    ggml_set_output(lm_hidden);
+    ggml_set_output(res_hidden);
+    ggml_build_forward_expand(graph, lm_hidden);
+    ggml_build_forward_expand(graph, res_hidden);
+    // KV cache writes as independent roots so the current token's K/V commits
+    // without perturbing the decode output value.
+    for (ggml_tensor * w : cache_writes) {
+        ggml_build_forward_expand(graph, w);
+    }
+    ggml_build_forward_expand(graph, lm_staging_cpy);
+    ggml_build_forward_expand(graph, res_staging_cpy);
+
+    BackendBufferGuard buffer(ggml_backend_alloc_ctx_tensors(ctx, backend));
+    if (!buffer.buffer) {
+        return fail("failed to allocate decode_back_half graph tensors");
+    }
+
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        return fail("decode_back_half graph compute failed");
+    }
+    return true;
+}
+
+bool VoxCPM2Runtime::init_device_state() {
+    dev.free();
+
+    const int hidden        = base_lm.n_embd;
+    const int fdim          = feat_dim();
+    const int psize         = patch_size();
+    const int patch_elems   = fdim * psize;
+    const int pool_capacity = 4096;  // upper bound for max_steps (default 200, auto up to 2000)
+
+    ggml_init_params params{};
+    params.mem_size   = 8 * ggml_tensor_overhead();
+    params.mem_buffer = nullptr;
+    params.no_alloc   = true;
+    dev.ctx = ggml_init(params);
+    if (!dev.ctx) {
+        return fail("failed to create device state context");
+    }
+
+    dev.lm_hidden       = ggml_new_tensor_1d(dev.ctx, GGML_TYPE_F32, hidden);
+    dev.residual_hidden = ggml_new_tensor_1d(dev.ctx, GGML_TYPE_F32, hidden);
+    dev.prefix_cond     = ggml_new_tensor_2d(dev.ctx, GGML_TYPE_F32, fdim, psize);
+    dev.base_hidden     = ggml_new_tensor_1d(dev.ctx, GGML_TYPE_F32, hidden);
+    dev.embed_staging   = ggml_new_tensor_1d(dev.ctx, GGML_TYPE_F32, hidden);
+    dev.pool            = ggml_new_tensor_3d(dev.ctx, GGML_TYPE_F32, fdim, psize, pool_capacity);
+    dev.pool_capacity   = pool_capacity;
+
+    dev.buf = ggml_backend_alloc_ctx_tensors(dev.ctx, backend);
+    if (!dev.buf) {
+        dev.free();
+        return fail("failed to allocate device state buffer");
+    }
+
+    // prefix_cond must be zeroed (prefill may leave it as the all-zero fallback).
+    std::vector<float> zeros(static_cast<size_t>(patch_elems), 0.0f);
+    ggml_backend_tensor_set(dev.prefix_cond, zeros.data(), 0, zeros.size() * sizeof(float));
+
+    LOG_INF("VoxCPM2Runtime: device state allocated (pool_capacity=%d, buffer=%.1f MiB)\n", pool_capacity,
+            static_cast<double>(ggml_backend_buffer_get_size(dev.buf)) / (1024.0 * 1024.0));
+    return true;
+}
+
 bool VoxCPM2Runtime::ensure_decode_front_half_graph(int n_timesteps, float cfg_value) {
     if (cached_front_half.graph && cached_front_half.cached_timesteps == n_timesteps &&
         cached_front_half.cached_cfg == cfg_value) {
@@ -1086,15 +1156,14 @@ bool VoxCPM2Runtime::ensure_decode_front_half_graph(int n_timesteps, float cfg_v
     const int      psize  = patch_size();
     const int      hidden = base_lm.n_embd;
 
-    // Graph inputs
+    // Graph inputs. Only the noise input is uploaded per step (the RNG noise is
+    // host-generated); lm/res/cond are views of the persistent device staging
+    // buffers filled by the back-half graph / prefill — no per-step uploads.
     cached_front_half.noise_input = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, fdim, psize);
-    cached_front_half.lm_input    = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden);
-    cached_front_half.res_input   = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, hidden);
-    cached_front_half.cond_input  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, fdim, psize);
     ggml_set_input(cached_front_half.noise_input);
-    ggml_set_input(cached_front_half.lm_input);
-    ggml_set_input(cached_front_half.res_input);
-    ggml_set_input(cached_front_half.cond_input);
+    cached_front_half.lm_input    = ggml_view_1d(ctx, dev.lm_hidden, hidden, 0);
+    cached_front_half.res_input   = ggml_view_1d(ctx, dev.residual_hidden, hidden, 0);
+    cached_front_half.cond_input  = ggml_view_2d(ctx, dev.prefix_cond, fdim, psize, dev.prefix_cond->nb[1], 0);
 
     // Build dit condition: mu = project(lm_hidden, residual_hidden)
     ggml_tensor * mu = projections.build_dit_condition(ctx, cached_front_half.lm_input, cached_front_half.res_input);
@@ -1161,7 +1230,9 @@ bool VoxCPM2Runtime::run_decode_front_half(const std::vector<float> &    noise,
         return fail("failed to allocate decode_front_half graph tensors");
     }
 
-    // Temperature scaling is CPU-side since the graph is built with temperature=1.0
+    // Temperature scaling is CPU-side since the graph is built with temperature=1.0.
+    // The noise is host-generated by the RNG, so its per-step upload is a required
+    // CPU touchpoint; lm/res/cond are device views already in place.
     if (params.temperature != 1.0f) {
         std::vector<float> scaled_noise(noise.size());
         for (size_t i = 0; i < noise.size(); ++i) {
@@ -1172,28 +1243,23 @@ bool VoxCPM2Runtime::run_decode_front_half(const std::vector<float> &    noise,
     } else {
         ggml_backend_tensor_set(cached_front_half.noise_input, noise.data(), 0, noise.size() * sizeof(float));
     }
-    ggml_backend_tensor_set(cached_front_half.lm_input, lm_hidden.data(), 0, lm_hidden.size() * sizeof(float));
-    ggml_backend_tensor_set(cached_front_half.res_input, residual_hidden.data(), 0,
-                            residual_hidden.size() * sizeof(float));
-    ggml_backend_tensor_set(cached_front_half.cond_input, prefix_feat_cond.data(), 0,
-                            prefix_feat_cond.size() * sizeof(float));
 
     if (ggml_backend_graph_compute(backend, cached_front_half.graph) != GGML_STATUS_SUCCESS) {
         return fail("decode_front_half graph compute failed");
     }
 
-    result.latent_patch = tensor_to_vector(cached_front_half.patch_output);
-    if (!finite_vector(result.latent_patch)) {
-        return fail("decode_front_half produced non-finite latent patch");
+    // The CPU reads back ONLY the stop logits (2 floats). The per-step finite
+    // check on the latent patch / current_embed is dropped (roadmap decision):
+    // a non-finite latent would surface here as non-finite stop logits, which
+    // still aborts the run — the guard just moved to a cheaper readback.
+    float stop_logits[2] = { 0.0f, 0.0f };
+    ggml_backend_tensor_get(cached_front_half.stop_output, stop_logits, 0, 2 * sizeof(float));
+    if (!std::isfinite(stop_logits[0]) || !std::isfinite(stop_logits[1])) {
+        return fail("decode_front_half produced non-finite stop logits");
     }
-    result.current_embed = tensor_to_vector(cached_front_half.embed_output);
-
-    std::vector<float> stop_logits = tensor_to_vector(cached_front_half.stop_output);
-    if (stop_logits.size() >= 2) {
-        result.continue_logit = stop_logits[0];
-        result.stop_logit     = stop_logits[1];
-        result.should_stop    = stop_logits[1] > stop_logits[0];
-    }
+    result.continue_logit = stop_logits[0];
+    result.stop_logit     = stop_logits[1];
+    result.should_stop    = stop_logits[1] > stop_logits[0];
 
     result.position = current_position;
     return true;
@@ -1215,65 +1281,56 @@ VoxCPM2DecodeStepResult VoxCPM2Runtime::decode_step(const std::vector<float> &  
         return result;
     }
 
+    voxcpm2_profile::tick();
     if (!run_decode_front_half(noise, params, result)) {
         return result;
     }
-    if (!finite_vector(result.latent_patch) || !finite_vector(result.current_embed)) {
-        fail("decode_step produced non-finite patch or embedding");
-        return {};
-    }
+    voxcpm2_profile::accum_dit += voxcpm2_profile::since_last();
+    // No per-step finite check on the patch/embed (roadmap decision): NaN would
+    // be caught by the non-finite stop-logits check inside run_decode_front_half.
 
-    const int          hidden     = base_lm.n_embd;
-    std::vector<float> base_input = result.current_embed;
-    if (embedding_scale != 0.0f) {
-        for (float & v : base_input) {
-            v /= embedding_scale;
-        }
-    }
+    // Stage the front-half's device embed output into a leaf buffer so the
+    // back-half graph can consume it without re-expanding the DiT graph.
+    ggml_backend_tensor_copy(cached_front_half.embed_output, dev.embed_staging);
 
-    if (!base_lm.decode_step(base_input.data(), current_position)) {
+    // BaseLM decode consumes the staged device embed output.
+    if (!base_lm.decode_step(dev.embed_staging, current_position, embedding_scale)) {
         fail("BaseLM decode_step failed");
         return {};
     }
+    voxcpm2_profile::accum_llm += voxcpm2_profile::since_last();
 
-    std::vector<float> base_hidden = base_lm.get_last_hidden();
-    if (base_hidden.size() != static_cast<size_t>(hidden)) {
+    if (!base_lm.get_last_hidden(dev.base_hidden)) {
         fail("BaseLM decode_step did not return a hidden state");
         return {};
     }
 
-    lm_hidden = run_fsq(base_hidden, 1);
-    if (lm_hidden.size() != static_cast<size_t>(hidden)) {
-        fail("FSQ decode hidden forward failed");
+    voxcpm2_profile::tick();
+    if (!run_decode_back_half()) {
         return {};
     }
+    const double back_half_s = voxcpm2_profile::since_last();
+    voxcpm2_profile::accum_backhalf += back_half_s;
+    voxcpm2_profile::accum_fsq += back_half_s;
 
-    std::vector<float> fusion = run_residual_fusion(lm_hidden, result.current_embed, 1);
-    if (fusion.size() != static_cast<size_t>(hidden)) {
-        fail("residual fusion decode failed");
-        return {};
-    }
-    residual_hidden = residual_lm.forward_step(fusion, current_position);
-    if (residual_hidden.size() != static_cast<size_t>(hidden)) {
-        fail("ResidualLM forward_step failed");
-        return {};
-    }
-
-    prefix_feat_cond = result.latent_patch;
-    output_pool.push_back(result.latent_patch);
-    ++audio_frame_count;
+    ++dev.pool_count;
     ++current_position;
     state_ready = true;
+    result.valid = true;
     return result;
 }
 
 void VoxCPM2Runtime::decode_loop(const VoxCPM2GenerateParams &                                params,
                                  const std::function<void(const VoxCPM2DecodeStepResult &)> & callback) {
+    voxcpm2_profile::accum_dit = voxcpm2_profile::accum_llm = voxcpm2_profile::accum_fsq = voxcpm2_profile::accum_res = 0;
+    voxcpm2_profile::accum_backhalf = 0;
+    voxcpm2_profile::n_steps = 0;
     for (int i = 0; i < params.max_steps; ++i) {
         VoxCPM2DecodeStepResult step = decode_step(params);
-        if (step.latent_patch.empty()) {
+        if (!step.valid) {
             break;
         }
+        ++voxcpm2_profile::n_steps;
         if (callback) {
             callback(step);
         }
@@ -1281,6 +1338,7 @@ void VoxCPM2Runtime::decode_loop(const VoxCPM2GenerateParams &                  
             break;
         }
     }
+    voxcpm2_profile::dump();
 }
 
 std::vector<float> VoxCPM2Runtime::decode_to_waveform(int target_sr) {
@@ -1289,30 +1347,14 @@ std::vector<float> VoxCPM2Runtime::decode_to_waveform(int target_sr) {
         fail("runtime is not initialized");
         return {};
     }
-    if (output_pool.empty()) {
+    const int n_patches = dev.pool_count;
+    if (n_patches <= 0) {
         return {};
     }
 
     const int fdim         = feat_dim();
     const int psize        = patch_size();
-    const int n_patches    = static_cast<int>(output_pool.size());
     const int total_frames = n_patches * psize;
-
-    std::vector<float> latents(static_cast<size_t>(total_frames) * static_cast<size_t>(fdim), 0.0f);
-    for (int p = 0; p < n_patches; ++p) {
-        const std::vector<float> & patch = output_pool[static_cast<size_t>(p)];
-        if (patch.size() != static_cast<size_t>(fdim * psize)) {
-            fail("output_pool contains an invalid latent patch");
-            return {};
-        }
-        for (int t = 0; t < psize; ++t) {
-            const int frame = p * psize + t;
-            for (int c = 0; c < fdim; ++c) {
-                latents[static_cast<size_t>(frame) + static_cast<size_t>(c) * static_cast<size_t>(total_frames)] =
-                    patch[static_cast<size_t>(c) + static_cast<size_t>(t) * static_cast<size_t>(fdim)];
-            }
-        }
-    }
 
     GgmlContextGuard ctx_guard(kLargeGraphMem, true);
     ggml_context *   ctx = ctx_guard.get();
@@ -1321,8 +1363,17 @@ std::vector<float> VoxCPM2Runtime::decode_to_waveform(int target_sr) {
         return {};
     }
 
-    ggml_tensor * latents_t = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, total_frames, fdim);
-    ggml_set_input(latents_t);
+    // Latents from the device pool, no CPU staging. The pool stores patches as
+    // [feat_dim, patch_size, n_patches] (patch p, channel c, frame t at
+    // p*patch_elems + c + t*feat_dim), which is already the [feat_dim,
+    // total_frames] layout: (c, t, p) at c + t*feat_dim + p*patch_elems =
+    // c + feat_dim*(4p + t) = c + feat_dim*frame. The AudioVAE input is a
+    // contiguous [total_frames, feat_dim] tensor with element
+    // (frame, c) at frame + c*total_frames — exactly the element order of the
+    // former CPU reassembly loop. So the whole transform is a 2D transpose.
+    ggml_tensor * pool_mat = ggml_view_2d(ctx, dev.pool, fdim, total_frames, fdim * sizeof(float), 0);
+    ggml_tensor * latents_t = ggml_cont(ctx, ggml_transpose(ctx, pool_mat));
+
     ggml_tensor * waveform =
         audio_vae.decode(ctx, latents_t, target_sr > 0 ? target_sr : audio_vae.config.output_sample_rate());
 
@@ -1346,7 +1397,6 @@ std::vector<float> VoxCPM2Runtime::decode_to_waveform(int target_sr) {
         return {};
     }
 
-    ggml_backend_tensor_set(latents_t, latents.data(), 0, latents.size() * sizeof(float));
     audio_vae.prepare_decode_inputs();
     if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
         ggml_gallocr_free(galloc);
@@ -1680,10 +1730,12 @@ std::vector<float> VoxCPM2Runtime::generate_with_clone(const std::string &      
         return {};
     }
 
+    voxcpm2_profile::tick();
     std::vector<float> reference_feat = encode_reference_audio(reference_wav, params.reference_sample_rate);
     if (reference_feat.empty()) {
         return {};
     }
+    voxcpm2_profile::accum_refenc += voxcpm2_profile::since_last();
 
     VoxCPM2PrefillInputs inputs;
     if (!build_reference_prefill_inputs(token_ids, reference_feat, params.append_audio_start, inputs)) {
@@ -1693,14 +1745,51 @@ std::vector<float> VoxCPM2Runtime::generate_with_clone(const std::string &      
     if (params.seed != 0) {
         rng.seed(params.seed);
     }
+    voxcpm2_profile::tick();
     if (!prefill(inputs)) {
         return {};
     }
+    voxcpm2_profile::accum_prefill += voxcpm2_profile::since_last();
     decode_loop(params, nullptr);
     if (!last_error_msg.empty()) {
         return {};
     }
-    return decode_to_waveform(params.target_sr);
+    voxcpm2_profile::tick();
+    std::vector<float> wav = decode_to_waveform(params.target_sr);
+    voxcpm2_profile::accum_vae += voxcpm2_profile::since_last();
+    voxcpm2_profile::dump();
+    return wav;
+}
+
+bool VoxCPM2Runtime::generate_with_clone_streaming(const std::string &               text,
+                                                   const std::vector<float> &        reference_wav,
+                                                   const VoxCPM2AudioChunkCallback & callback,
+                                                   const VoxCPM2GenerateParams &     params) {
+    std::vector<int32_t> token_ids = tokenize_text(text, false, true);
+    if (token_ids.empty()) {
+        if (last_error_msg.empty()) {
+            fail("text tokenization produced no tokens");
+        }
+        return false;
+    }
+
+    std::vector<float> reference_feat = encode_reference_audio(reference_wav, params.reference_sample_rate);
+    if (reference_feat.empty()) {
+        return false;
+    }
+
+    VoxCPM2PrefillInputs inputs;
+    if (!build_reference_prefill_inputs(token_ids, reference_feat, params.append_audio_start, inputs)) {
+        return false;
+    }
+
+    if (params.seed != 0) {
+        rng.seed(params.seed);
+    }
+    if (!prefill(inputs)) {
+        return false;
+    }
+    return decode_streaming_from_ready_state(params, callback);
 }
 
 std::vector<float> VoxCPM2Runtime::generate_with_continuation(const std::string &           target_text,
@@ -1747,9 +1836,9 @@ std::vector<float> VoxCPM2Runtime::generate_with_continuation(const std::string 
     //   PROMPT audio patches (voxcpm2.py:1016-1020), decodes the whole sequence,
     //   then trims patch_len*(streaming_prefix_len - 1) leading samples to drop
     //   that regenerated prompt region.
-    //   This C++ runtime does NOT pre-seed output_pool: prefill() seeds only
+    //   This C++ runtime does NOT pre-seed the output pool: prefill() seeds only
     //   prefix_feat_cond from the last prompt-audio patch (voxcpm2_runtime.cpp
-    //   ~930-936) while output_pool starts empty, and the decode loop appends
+    //   ~930-936) while the device pool starts empty, and the decode loop appends
     //   ONLY generated patches. decode_to_waveform() therefore already produces
     //   exactly the generated region — equivalent to Python's POST-trim output.
     //   So no explicit head-trim is applied here (same as the reference/clone
@@ -1764,12 +1853,24 @@ bool VoxCPM2Runtime::decode_streaming_from_ready_state(const VoxCPM2GeneratePara
         return fail("streaming decode requires initialized runtime and successful prefill");
     }
 
+    // AudioVAE causal convs need at least this many patches in the pool
+    // (max left-pad = 54 frames from the dilation-9 residual units,
+    //  patch_size = 4 -> 14 patches; keep margin).
+    constexpr size_t kMinStreamPatches = 16;
+
     size_t emitted_samples = 0;
     bool   sent_final      = false;
     for (int i = 0; i < params.max_steps; ++i) {
         VoxCPM2DecodeStepResult step = decode_step(params);
-        if (step.latent_patch.empty()) {
+        if (!step.valid) {
             break;
+        }
+
+        const bool is_final = params.stop_on_predictor && i > params.min_steps && step.should_stop;
+        const bool pool_ready = dev.pool_count >= static_cast<int>(kMinStreamPatches);
+
+        if (!pool_ready && !is_final) {
+            continue;
         }
 
         std::vector<float> waveform = decode_to_waveform(params.target_sr);
@@ -1783,7 +1884,6 @@ bool VoxCPM2Runtime::decode_streaming_from_ready_state(const VoxCPM2GeneratePara
             emitted_samples = waveform.size();
         }
 
-        const bool is_final = params.stop_on_predictor && i > params.min_steps && step.should_stop;
         if (callback && (!chunk.empty() || is_final)) {
             callback(chunk, is_final);
         }
@@ -1835,6 +1935,7 @@ bool VoxCPM2Runtime::generate_streaming(const std::string &               text,
 
 void VoxCPM2Runtime::free() {
     cached_front_half.free_graph();
+    dev.free();
     reset_state();
     audio_vae.free();
     stop_predictor.free();

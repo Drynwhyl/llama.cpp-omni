@@ -106,9 +106,9 @@ bool MiniCPMLM::prefill(const float * embd, int n_tokens, int n_past) {
     return true;
 }
 
-bool MiniCPMLM::decode_step(const float * embd, int n_past) {
+bool MiniCPMLM::decode_step(ggml_tensor * embd, int n_past, float embedding_scale) {
     if (!ctx || !embd) {
-        LOG_ERR("decode_step: invalid args\n");
+        LOG_ERR("decode_step: invalid args (ctx=%p, embd=%p)\n", (void *) ctx, (const void *) embd);
         return false;
     }
 
@@ -116,13 +116,22 @@ bool MiniCPMLM::decode_step(const float * embd, int n_past) {
         return false;
     }
 
-    batch.pos[0]       = n_past;
-    batch.n_seq_id[0]  = 1;
-    batch.seq_id[0][0]  = 0;
-    batch.logits[0]    = 1;
+    // Device -> host into the persistent batch.embd staging buffer.
+    ggml_backend_tensor_get(embd, batch.embd, 0, n_embd * sizeof(float));
 
-    // Single token embedding
-    memcpy(batch.embd, embd, n_embd * sizeof(float));
+    // In-place embedding scale on the staging buffer. Identical per-element
+    // operation (v = v / embedding_scale) and order as the former host-side
+    // scaling loop, so the values uploaded by llama_decode are bit-identical.
+    if (embedding_scale != 0.0f) {
+        for (int i = 0; i < n_embd; ++i) {
+            batch.embd[i] /= embedding_scale;
+        }
+    }
+
+    batch.pos[0]      = n_past;
+    batch.n_seq_id[0] = 1;
+    batch.seq_id[0][0] = 0;
+    batch.logits[0]   = 1;
 
     int ret = llama_decode(ctx, batch);
     if (ret != 0) {
@@ -134,19 +143,19 @@ bool MiniCPMLM::decode_step(const float * embd, int n_past) {
     return true;
 }
 
-std::vector<float> MiniCPMLM::get_last_hidden() const {
-    if (!ctx) {
-        return {};
+bool MiniCPMLM::get_last_hidden(ggml_tensor * dst) const {
+    if (!ctx || !dst) {
+        LOG_ERR("get_last_hidden: invalid args\n");
+        return false;
     }
 
     const float * embd_out = llama_get_embeddings_ith(ctx, -1);
     if (!embd_out) {
-        return {};
+        return false;
     }
 
-    std::vector<float> result(n_embd);
-    memcpy(result.data(), embd_out, n_embd * sizeof(float));
-    return result;
+    ggml_backend_tensor_set(dst, embd_out, 0, n_embd * sizeof(float));
+    return true;
 }
 
 std::vector<float> MiniCPMLM::get_all_hidden() const {

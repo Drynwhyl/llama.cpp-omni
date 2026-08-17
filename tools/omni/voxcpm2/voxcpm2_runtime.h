@@ -46,12 +46,11 @@ struct VoxCPM2PrefillInputs {
 };
 
 struct VoxCPM2DecodeStepResult {
-    std::vector<float> latent_patch;   // [feat_dim, patch_size], GGML layout
-    std::vector<float> current_embed;  // [lm_hidden_size]
-    float              continue_logit = 0.0f;
-    float              stop_logit     = 0.0f;
-    bool               should_stop    = false;
-    int                position       = 0;
+    bool   valid          = false;  // true when the step produced a latent patch
+    float  continue_logit = 0.0f;
+    float  stop_logit     = 0.0f;
+    bool   should_stop    = false;
+    int    position       = 0;
 };
 
 struct VoxCPM2TokenEmbeddingTable {
@@ -84,13 +83,8 @@ struct VoxCPM2ResidualLM {
     VoxCPM2ResidualLM & operator=(VoxCPM2ResidualLM &&)      = delete;
 
     bool               init_from_gguf(const std::string & path, ggml_backend_t backend);
-    // Full-sequence forward (no KV cache)
-    std::vector<float> forward(const std::vector<float> & input, int seq_len) const;
-    std::vector<float> forward_last(const std::vector<float> & input, int seq_len) const;
     // Prefill with KV cache (populates cache positions 0..seq_len-1, returns last hidden)
     std::vector<float> prefill_kv(const std::vector<float> & input, int seq_len);
-    // Single-step decode with KV cache (processes 1 token at `position`)
-    std::vector<float> forward_step(const std::vector<float> & input_1d, int position);
     void               clear_kv();
     void               free();
 };
@@ -107,14 +101,7 @@ struct VoxCPM2Runtime {
     StopTokenPredictor         stop_predictor;
     VoxCPM2TokenEmbeddingTable token_embeddings;
 
-    std::vector<float>              lm_hidden;
-    std::vector<float>              residual_hidden;
-    std::vector<float>              prefix_feat_cond;
-    std::vector<float>              residual_input_history;
-    std::vector<std::vector<float>> output_pool;
-
-    int current_position  = 0;
-    int audio_frame_count = 0;
+    int current_position = 0;
 
     VoxCPM2Runtime();
     ~VoxCPM2Runtime();
@@ -147,6 +134,10 @@ struct VoxCPM2Runtime {
     std::vector<float>   generate_with_clone(const std::string &           text,
                                              const std::vector<float> &    reference_wav,
                                              const VoxCPM2GenerateParams & params = {});
+    bool                 generate_with_clone_streaming(const std::string &               text,
+                                                       const std::vector<float> &        reference_wav,
+                                                       const VoxCPM2AudioChunkCallback & callback,
+                                                       const VoxCPM2GenerateParams &     params = {});
     std::vector<float>   generate_with_continuation(const std::string &           target_text,
                                                     const std::string &           prompt_text,
                                                     const std::vector<float> &    prompt_wav,
@@ -178,6 +169,27 @@ struct VoxCPM2Runtime {
     int sample_rate() const { return audio_vae.config.output_sample_rate(); }
 
   private:
+    // Device-side pipeline state: persistent backend (Vulkan) buffers holding
+    // every intermediate tensor of the decode loop. No per-step CPU<->GPU
+    // round trips; the CPU only reads the stop logits, the RNG noise input,
+    // and the final waveform.
+    struct DeviceState {
+        ggml_context *        ctx = nullptr;  // owning ctx for the state tensors
+        ggml_backend_buffer_t buf = nullptr;  // backend buffer backing all of them
+
+        ggml_tensor * lm_hidden       = nullptr;  // [hidden] F32 — FSQ output / DiT lm input
+        ggml_tensor * residual_hidden = nullptr;  // [hidden] F32 — ResidualLM output / DiT res input
+        ggml_tensor * prefix_cond     = nullptr;  // [feat_dim, patch_size] F32 — last latent patch
+        ggml_tensor * base_hidden     = nullptr;  // [hidden] F32 — BaseLM hidden state (FSQ input)
+        ggml_tensor * embed_staging   = nullptr;  // [hidden] F32 — front-half current_embed staging (leaf for back-half)
+        ggml_tensor * pool            = nullptr;  // [feat_dim, patch_size, capacity] F32
+
+        int pool_capacity = 0;
+        int pool_count    = 0;  // patches written to the pool
+
+        void free();
+    } dev;
+
     ggml_backend_t                                    backend             = nullptr;  // owned
     bool                                              is_initialized      = false;
     bool                                              state_ready         = false;
@@ -227,6 +239,13 @@ struct VoxCPM2Runtime {
                                                const VoxCPM2GenerateParams & params,
                                                VoxCPM2DecodeStepResult &     result);
     bool                 ensure_decode_front_half_graph(int n_timesteps, float cfg_value);
+    // Combined "decode_back_half" graph: FSQ(base_hidden) -> residual fusion ->
+    // ResidualLM forward step, with device-tensor inputs (views of the device
+    // staging buffers) and device-tensor outputs (persistent lm_hidden /
+    // residual_hidden staging, KV cache writes). Rebuilt per step because the
+    // ResidualLM graph shape depends on the KV position.
+    bool                 run_decode_back_half();
+    bool                 init_device_state();
     bool                 build_text_tokenizer_metadata(const std::string & base_lm_path);
     bool                 build_reference_prefill_inputs(const std::vector<int32_t> & text_token_ids,
                                                         const std::vector<float> &   reference_feat,

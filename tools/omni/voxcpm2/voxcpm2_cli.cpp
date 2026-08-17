@@ -284,7 +284,19 @@ static int run_synthesis(const CliConfig & cfg) {
                 static_cast<double>(ref_wav.size()) / ref_sr, ref_sr);
 
         params.reference_sample_rate = ref_sr;
-        wav = runtime.generate_with_clone(cfg.text, ref_wav, params);
+        if (cfg.streaming) {
+            LOG_INF("Generating (streaming clone)...\n");
+            std::vector<float> all_wav;
+            runtime.generate_with_clone_streaming(cfg.text, ref_wav,
+                [&all_wav](const std::vector<float> & chunk, bool is_final) {
+                    all_wav.insert(all_wav.end(), chunk.begin(), chunk.end());
+                    LOG_INF("  Chunk: %zu samples%s\n", chunk.size(), is_final ? " (final)" : "");
+                },
+                params);
+            wav = std::move(all_wav);
+        } else {
+            wav = runtime.generate_with_clone(cfg.text, ref_wav, params);
+        }
         if (wav.empty()) {
             LOG_ERR("Voice cloning failed: %s\n", runtime.last_error().c_str());
             return 1;
