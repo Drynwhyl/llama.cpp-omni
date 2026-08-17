@@ -1784,6 +1784,29 @@ static std::string vk_pipeline_stats_filter;
 // for graphs that repeat across decode steps.
 static bool vk_graph_replay_env_enabled = false;
 
+// Phase 4 diagnostics (GGML_VK_GRAPH_PROF=1): aggregate per-phase timing of
+// graph computes (node traversal / sync barriers / submits) and barrier
+// counts. Timing is read-only; no numerics impact.
+static bool vk_graph_prof_enabled = false;
+static thread_local uint64_t tl_sync_us = 0;
+static thread_local uint64_t tl_n_syncs = 0;
+static thread_local uint64_t tl_submit_us = 0;
+static thread_local uint64_t tl_n_submits = 0;
+
+struct vk_graph_prof_agg {
+    uint64_t loop_us = 0;
+    uint64_t sync_us = 0;
+    uint64_t n_syncs = 0;
+    uint64_t n_sync_raw = 0;
+    uint64_t n_sync_waw = 0;
+    uint64_t n_sync_war = 0;
+    uint64_t n_sync_other = 0;
+    uint64_t submit_us = 0;
+    uint64_t n_submits = 0;
+    uint64_t n_nodes = 0;
+    uint64_t n_graphs = 0;
+};
+
 class vk_perf_logger {
   public:
     void print_timings(bool force = false) {
@@ -2152,6 +2175,10 @@ struct ggml_backend_vk_context {
     vk_graph_replay_cache graph_replay_cache;
     // Non-null while a graph is being recorded into a cache entry.
     vk_graph_replay_record * graph_replay_active {};
+
+    // Phase 4 diagnostics (GGML_VK_GRAPH_PROF=1)
+    vk_graph_prof_agg graph_prof;
+    int graph_prof_printed = 0;
 };
 
 static void * const vk_ptr_base = (void *)(uintptr_t) 0x1000;  // NOLINT
@@ -2764,10 +2791,18 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
 }
 
 static void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
+    uint64_t t_submit = 0;
+    if (vk_graph_prof_enabled) {
+        t_submit = ggml_time_us();
+        tl_n_submits++;
+    }
     if (ctx->seqs.empty()) {
         if (fence) {
             std::lock_guard<std::mutex> guard(queue_mutex);
             ctx->p->q->queue.submit({}, fence);
+        }
+        if (vk_graph_prof_enabled) {
+            tl_submit_us += ggml_time_us() - t_submit;
         }
         return;
     }
@@ -2840,6 +2875,10 @@ static void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
     ctx->p->q->queue.submit(submit_infos, fence);
 
     ctx->seqs.clear();
+
+    if (vk_graph_prof_enabled) {
+        tl_submit_us += ggml_time_us() - t_submit;
+    }
 }
 
 static uint32_t ggml_vk_find_queue_family_index(std::vector<vk::QueueFamilyProperties>& queue_family_props, const vk::QueueFlags& required, const vk::QueueFlags& avoid, int32_t compute_index, uint32_t min_num_queues) {
@@ -3215,6 +3254,12 @@ static void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subct
         ctx->prealloc_x_need_sync = ctx->prealloc_y_need_sync = ctx->prealloc_split_k_need_sync = false;
     }
 
+    uint64_t t_sync = 0;
+    if (vk_graph_prof_enabled) {
+        t_sync = ggml_time_us();
+        tl_n_syncs++;
+    }
+
     subctx->s->buffer->buf.pipelineBarrier(
         subctx->p->q->stage_flags,
         subctx->p->q->stage_flags,
@@ -3226,6 +3271,10 @@ static void ggml_vk_sync_buffers(ggml_backend_vk_context* ctx, vk_context& subct
         {},
         {}
     );
+
+    if (vk_graph_prof_enabled) {
+        tl_sync_us += ggml_time_us() - t_sync;
+    }
 }
 
 static void ggml_vk_reset_event(vk_context& ctx, vk::Event& event) {
@@ -5734,12 +5783,12 @@ static vk_device ggml_vk_get_device(size_t idx) {
         device_features2.pNext = nullptr;
         device_features2.features = (VkPhysicalDeviceFeatures)device_features;
 
-        VkPhysicalDeviceVulkan11Features vk11_features;
+        VkPhysicalDeviceVulkan11Features vk11_features = {};
         vk11_features.pNext = nullptr;
         vk11_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
         device_features2.pNext = &vk11_features;
 
-        VkPhysicalDeviceVulkan12Features vk12_features;
+        VkPhysicalDeviceVulkan12Features vk12_features = {};
         vk12_features.pNext = nullptr;
         vk12_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
         vk11_features.pNext = &vk12_features;
@@ -6497,6 +6546,7 @@ static void ggml_vk_instance_init() {
     vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr;
     vk_enable_sync_logger = getenv("GGML_VK_SYNC_LOGGER") != nullptr;
     vk_graph_replay_env_enabled = getenv("GGML_VK_GRAPH_REPLAY") != nullptr;
+    vk_graph_prof_enabled = getenv("GGML_VK_GRAPH_PROF") != nullptr;
     vk_memory_logger_enabled = getenv("GGML_VK_MEMORY_LOGGER") != nullptr;
     const char* GGML_VK_PIPELINE_STATS = getenv("GGML_VK_PIPELINE_STATS");
     if (GGML_VK_PIPELINE_STATS != nullptr) {
@@ -13815,12 +13865,23 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
 
         // For all fused ops, check if the destination node or any of the source
         // nodes require synchronization.
+        // Phase 4 (diagnostics): classify the sync trigger — RAW (a source is
+        // read after an unsynced write: real producer->consumer dependency),
+        // WAW (a node writes over an unsynced live write: galloc reuse),
+        // WAR (a node writes over an unsynced read region: galloc reuse).
+        int sync_reason = 0;  // 0 none, 1 RAW, 2 WAW, 3 WAR
         for (int32_t i = 0; i < ctx->num_additional_fused_ops + 1 && !need_sync; ++i) {
             const ggml_tensor *cur_node = cgraph->nodes[node_idx + i];
             // If the node actually writes to memory, then check if it needs to sync
             if (ctx->fused_ops_write_mask & (1 << i)) {
-                if (overlaps_unsynced(cur_node, ctx->unsynced_nodes_read) || overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
+                if (overlaps_unsynced(cur_node, ctx->unsynced_nodes_written)) {
                     need_sync = true;
+                    sync_reason = 2;  // WAW: write over unsynced live write
+                    break;
+                }
+                if (overlaps_unsynced(cur_node, ctx->unsynced_nodes_read)) {
+                    need_sync = true;
+                    sync_reason = 3;  // WAR: write over unsynced read region
                     break;
                 }
             }
@@ -13830,12 +13891,21 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
                 }
                 if (overlaps_unsynced(cur_node->src[j], ctx->unsynced_nodes_written)) {
                     need_sync = true;
+                    sync_reason = 1;  // RAW: consumer reads an unsynced write
                     break;
                 }
             }
         }
 
         if (need_sync) {
+            if (vk_graph_prof_enabled) {
+                ctx->graph_prof.n_sync_raw   += (sync_reason == 1);
+                ctx->graph_prof.n_sync_waw   += (sync_reason == 2);
+                ctx->graph_prof.n_sync_war   += (sync_reason == 3);
+                if (sync_reason == 0) {
+                    ctx->graph_prof.n_sync_other++;
+                }
+            }
             if (vk_enable_sync_logger) {
                 std::cerr <<  "sync" << std::endl;
             }
@@ -14371,6 +14441,21 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_sets.clear();
 
     ctx->compute_cmd_pool.destroy(ctx->device->device);
+    if (vk_graph_prof_enabled) {
+        const vk_graph_prof_agg & p = ctx->graph_prof;
+        if (p.n_graphs > 0) {
+            std::cerr << "graph_prof TOTAL: graphs=" << p.n_graphs << " nodes=" << p.n_nodes
+                      << " loop=" << p.loop_us << "us sync=" << p.sync_us << "us (" << (100.0 * p.sync_us) / p.loop_us << "%)"
+                      << " n_syncs=" << p.n_syncs << " (" << (100.0 * p.n_syncs) / p.n_nodes << "%/node)"
+                      << " [raw=" << p.n_sync_raw << " waw=" << p.n_sync_waw << " war=" << p.n_sync_war
+                      << " other=" << p.n_sync_other << "]"
+                      << " encode=" << (p.loop_us - p.sync_us - p.submit_us) << "us ("
+                      << (100.0 * (p.loop_us - p.sync_us - p.submit_us)) / p.loop_us << "%)"
+                      << " submit=" << p.submit_us << "us (" << (100.0 * p.submit_us) / p.loop_us << "%)"
+                      << " n_submits=" << p.n_submits
+                      << std::endl;
+        }
+    }
     if (ctx->graph_replay_enabled) {
         for (size_t i = 0; i < ctx->graph_replay_cache.records.size(); i++) {
             const vk_graph_replay_record & rec = ctx->graph_replay_cache.records[i];
@@ -15806,6 +15891,13 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     uint64_t mul_mat_bytes = 0;
     uint64_t total_mul_mat_bytes = 0;
     uint64_t mul_mat_bytes_per_submit = std::min(uint64_t(100*1000*1000), ctx->last_total_mul_mat_bytes / 40u);
+
+    uint64_t t_loop_start = 0;
+    uint64_t last_raw = 0, last_waw = 0, last_war = 0, last_oth = 0;
+    if (vk_graph_prof_enabled) {
+        t_loop_start = ggml_time_us();
+        tl_sync_us = tl_n_syncs = tl_submit_us = tl_n_submits = 0;
+    }
     for (int i = 0; i < cgraph->n_nodes; i++) {
         if (first_node_in_batch) {
             submit_node_idx = i;
@@ -16073,6 +16165,44 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     ctx->last_total_mul_mat_bytes = total_mul_mat_bytes;
+
+    if (vk_graph_prof_enabled) {
+        const uint64_t loop_us = ggml_time_us() - t_loop_start;
+        ctx->graph_prof.loop_us += loop_us;
+        ctx->graph_prof.sync_us += tl_sync_us;
+        ctx->graph_prof.n_syncs += tl_n_syncs;
+        ctx->graph_prof.submit_us += tl_submit_us;
+        ctx->graph_prof.n_submits += tl_n_submits;
+        ctx->graph_prof.n_nodes += cgraph->n_nodes;
+        ctx->graph_prof.n_graphs++;
+
+        // per-graph diagnostics: print all graphs with >= 800 nodes (the DiT
+        // decode graphs) plus the first few graphs; raw/waw/war are deltas
+        // (ctx->graph_prof holds cumulative totals)
+        const uint64_t d_raw = ctx->graph_prof.n_sync_raw - last_raw;
+        const uint64_t d_waw = ctx->graph_prof.n_sync_waw - last_waw;
+        const uint64_t d_war = ctx->graph_prof.n_sync_war - last_war;
+        const uint64_t d_oth = ctx->graph_prof.n_sync_other - last_oth;
+        last_raw = ctx->graph_prof.n_sync_raw;
+        last_waw = ctx->graph_prof.n_sync_waw;
+        last_war = ctx->graph_prof.n_sync_war;
+        last_oth = ctx->graph_prof.n_sync_other;
+
+        if (vk_graph_prof_enabled) {
+            ctx->graph_prof_printed++;
+            const uint64_t encode_us = loop_us - tl_sync_us - tl_submit_us;
+            std::cerr << "graph_prof: nodes=" << cgraph->n_nodes
+                      << " loop=" << loop_us << "us"
+                      << " sync=" << tl_sync_us << "us (" << (100.0 * tl_sync_us) / loop_us << "%)"
+                      << " n_syncs=" << tl_n_syncs << " (" << (100.0 * tl_n_syncs) / cgraph->n_nodes << "%/node)"
+                      << " [raw=" << d_raw << " waw=" << d_waw
+                      << " war=" << d_war << " other=" << d_oth << "]"
+                      << " encode=" << encode_us << "us (" << (100.0 * encode_us) / loop_us << "%)"
+                      << " submit=" << tl_submit_us << "us (" << (100.0 * tl_submit_us) / loop_us << "%)"
+                      << " n_submits=" << tl_n_submits
+                      << std::endl;
+        }
+    }
 
     // Phase 3: finish recording a graph into a secondary command buffer and
     // execute it for the first time. Subsequent computes of the same graph hit
