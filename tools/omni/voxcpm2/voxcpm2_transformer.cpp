@@ -140,11 +140,27 @@ static ggml_tensor * attention_forward(ggml_context *                         ct
 }
 
 static ggml_tensor * mlp_forward(ggml_context * ctx, ggml_tensor * hidden, const VoxCPM2TransformerLayerWeights & lw) {
-    // Phase 2 note: a fused [ffn_gate | ffn_up] MUL_MAT followed by
-    // silu/mul on row-block views was tested and REJECTED: the ggml-vulkan
-    // elementwise MUL produces incorrect values when an operand is a strided
-    // view of a larger tensor (verified empirically), so the fused path is not
-    // byte-identical. Keep the separate gate/up projections.
+    if (lw.ffn_gate_up) {
+        // Fused gate+up: one MUL_MAT over [ffn_gate | ffn_up]. Rows
+        // [0, inter) are gate, [inter, 2*inter) are up — each output row is
+        // bit-identical to the separate MUL_MAT's row.
+        const int64_t seq_tokens = hidden->ne[1];
+        const int64_t inter      = lw.ffn_gate->ne[1];
+        ggml_tensor * fused      = ggml_mul_mat(ctx, lw.ffn_gate_up, hidden);  // [2*inter, seq]
+        // SILU must not be applied to a strided view: the specialized unary
+        // shaders (silu.comp etc.) index linearly and ignore nb strides. Apply
+        // silu to the whole contiguous fused output instead; the gate half of
+        // silu(fused) equals silu(gate) elementwise. The gate/up splits below
+        // are strided views feeding the generic binary MUL, which is
+        // stride-aware (verified bit-identical).
+        ggml_tensor * gate_silu = ggml_silu(ctx, fused);  // [2*inter, seq]
+        ggml_tensor * gate      = ggml_view_2d(ctx, gate_silu, inter, seq_tokens, gate_silu->nb[1], 0);
+        ggml_tensor * up        = ggml_view_2d(ctx, fused, inter, seq_tokens, fused->nb[1],
+                                               static_cast<size_t>(inter) * fused->nb[0]);
+        ggml_tensor * gated_up  = ggml_mul(ctx, gate, up);
+        return ggml_mul_mat(ctx, lw.ffn_down, gated_up);
+    }
+
     ggml_tensor * gate  = ggml_mul_mat(ctx, lw.ffn_gate, hidden);
     ggml_tensor * up    = ggml_mul_mat(ctx, lw.ffn_up, hidden);
     gate                = ggml_silu(ctx, gate);
@@ -584,7 +600,8 @@ bool voxcpm2_transformer_build_fused_weights(VoxCPM2TransformerWeights & weights
         weights.fused_ctx = nullptr;
     }
     for (auto & lw : weights.layers) {
-        lw.wqkv = nullptr;
+        lw.wqkv       = nullptr;
+        lw.ffn_gate_up = nullptr;
     }
 
     const size_t n_layers = weights.layers.size();
@@ -592,12 +609,12 @@ bool voxcpm2_transformer_build_fused_weights(VoxCPM2TransformerWeights & weights
         return false;
     }
     const VoxCPM2TransformerLayerWeights & first = weights.layers.front();
-    if (!first.wq || !first.wk || !first.wv) {
+    if (!first.wq || !first.wk || !first.wv || !first.ffn_gate || !first.ffn_up) {
         return false;
     }
 
     ggml_init_params params{};
-    params.mem_size   = (n_layers + 4) * ggml_tensor_overhead();
+    params.mem_size   = (2 * n_layers + 4) * ggml_tensor_overhead();
     params.mem_buffer = nullptr;
     params.no_alloc   = true;
     weights.fused_ctx = ggml_init(params);
@@ -610,7 +627,9 @@ bool voxcpm2_transformer_build_fused_weights(VoxCPM2TransformerWeights & weights
         const int64_t q_rows = lw.wq->ne[1];
         const int64_t k_rows = lw.wk->ne[1];
         const int64_t v_rows = lw.wv->ne[1];
-        lw.wqkv = ggml_new_tensor_2d(weights.fused_ctx, lw.wq->type, hidden, q_rows + k_rows + v_rows);
+        const int64_t inter  = lw.ffn_gate->ne[1];
+        lw.wqkv       = ggml_new_tensor_2d(weights.fused_ctx, lw.wq->type, hidden, q_rows + k_rows + v_rows);
+        lw.ffn_gate_up = ggml_new_tensor_2d(weights.fused_ctx, lw.ffn_gate->type, hidden, 2 * inter);
     }
 
     weights.fused_buf = ggml_backend_alloc_ctx_tensors(weights.fused_ctx, backend);
@@ -618,7 +637,8 @@ bool voxcpm2_transformer_build_fused_weights(VoxCPM2TransformerWeights & weights
         ggml_free(weights.fused_ctx);
         weights.fused_ctx = nullptr;
         for (auto & lw : weights.layers) {
-            lw.wqkv = nullptr;
+            lw.wqkv       = nullptr;
+            lw.ffn_gate_up = nullptr;
         }
         return false;
     }
@@ -627,6 +647,7 @@ bool voxcpm2_transformer_build_fused_weights(VoxCPM2TransformerWeights & weights
     bool ok = true;
     for (auto & lw : weights.layers) {
         ok &= concat_rows_into(lw.wqkv, { lw.wq, lw.wk, lw.wv });
+        ok &= concat_rows_into(lw.ffn_gate_up, { lw.ffn_gate, lw.ffn_up });
     }
     return ok;
 }

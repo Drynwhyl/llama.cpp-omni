@@ -68,10 +68,13 @@ struct VoxCPM2TransformerLayerWeights {
     // per-row projection matrices, precomputed once at load time so the decode
     // graph issues one MUL_MAT instead of three. Rows are ordered [wq | wk | wv],
     // so each output row of the fused MUL_MAT is bit-identical to the
-    // corresponding separate MUL_MAT's row. (The analogous gate|up fusion was
-    // rejected: the ggml-vulkan elementwise MUL computes wrong values on strided
-    // views, so the MLP keeps separate gate/up projections.)
+    // corresponding separate MUL_MAT's row.
     ggml_tensor * wqkv = nullptr;  // [hidden, (n_heads + 2*n_kv_heads)*head_dim]
+
+    // Fused FFN gate|up weight (Phase 2 follow-up): byte-exact concatenation of
+    // [ffn_gate | ffn_up] so the MLP issues one MUL_MAT; rows [0, inter) are
+    // gate, [inter, 2*inter) are up.
+    ggml_tensor * ffn_gate_up = nullptr;  // [hidden, 2*intermediate_size]
 };
 
 struct VoxCPM2TransformerWeights {
