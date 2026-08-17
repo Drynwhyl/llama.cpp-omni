@@ -1728,6 +1728,7 @@ struct ggml_vk_garbage_collector {
 static void ggml_vk_preallocate_buffers(ggml_backend_vk_context * ctx, vk_context subctx);
 static void ggml_vk_load_shaders(vk_device& device);
 static void ggml_pipeline_allocate_descriptor_sets(ggml_backend_vk_context * ctx);
+static vk::DescriptorSet & ggml_vk_next_descriptor_set(ggml_backend_vk_context * ctx);
 
 static bool vk_memory_logger_enabled = false;
 
@@ -1775,6 +1776,13 @@ static bool vk_enable_sync_logger = false;
 // number of calls between perf logger prints
 static uint32_t vk_perf_logger_frequency = 1;
 static std::string vk_pipeline_stats_filter;
+
+// Phase 3: GGML_VK_GRAPH_REPLAY — record each repeating graph's vkCmd stream
+// once into a secondary command buffer and replay it with a single
+// vkCmdExecuteCommands per graph compute, removing the per-node CPU encoding
+// (node traversal, fusion scan, descriptor-set creation, vkCmd* recording)
+// for graphs that repeat across decode steps.
+static bool vk_graph_replay_env_enabled = false;
 
 class vk_perf_logger {
   public:
@@ -1942,6 +1950,136 @@ class vk_perf_logger {
     uint32_t print_count {};
 };
 
+// A single recorded graph compute. Owns everything the recording references:
+// the secondary command buffer, its command pool, every descriptor set (and
+// their pools) written at record time, and strong refs to every device buffer
+// used as a src/dst. Nothing in the record is reset by ggml_vk_graph_cleanup,
+// so it stays valid across computes as long as the key matches.
+struct vk_graph_replay_record {
+    ggml_backend_vk_context * ctx = nullptr;
+    uint64_t key[2] = { 0, 0 };
+
+    // Command storage. pool_ctx mirrors vk_command_pool (q + pool) so the
+    // recording context can use it; cmd is the secondary-level buffer, managed
+    // manually (not part of pool_ctx.cmd_buffers).
+    vk_command_pool pool_ctx;
+    vk_command_buffer cmd;
+
+    // Descriptor storage written during recording.
+    std::vector<vk::DescriptorPool> desc_pools;
+    std::vector<vk::DescriptorSet> descriptor_sets;
+
+    // Host-side staging that must re-run before each replay.
+    std::vector<vk_staging_memcpy> in_memcpys;
+    std::vector<vk_staging_memset> memsets;
+
+    // Device buffers the recording references, kept alive.
+    std::vector<vk_buffer> buffers;
+
+    // LRU + stats.
+    uint64_t last_used_sequence = 0;
+    uint64_t hits = 0;
+    uint64_t misses = 0;
+
+    void destroy(vk::Device & device) {
+        if (pool_ctx.pool) {
+            device.destroyCommandPool(pool_ctx.pool);
+        }
+        pool_ctx.pool = nullptr;
+        for (auto & pool : desc_pools) {
+            device.destroyDescriptorPool(pool);
+        }
+        desc_pools.clear();
+        descriptor_sets.clear();
+        buffers.clear();
+        in_memcpys.clear();
+        memsets.clear();
+        cmd.buf = nullptr;
+        ctx = nullptr;
+    }
+
+    // Allocate (and grow) a descriptor set owned by this record. The record's
+    // sets are never reused or rewritten by later computes, so the recorded
+    // secondary buffer keeps referencing valid descriptor contents.
+    vk::DescriptorSet & get_descriptor_set(vk_device & device, uint32_t idx) {
+        while (idx >= descriptor_sets.size()) {
+            if (desc_pools.empty() || (descriptor_sets.size() % VK_DEVICE_DESCRIPTOR_POOL_SIZE == 0)) {
+                vk::DescriptorPoolSize pool_size(vk::DescriptorType::eStorageBuffer, MAX_PARAMETER_COUNT * VK_DEVICE_DESCRIPTOR_POOL_SIZE);
+                vk::DescriptorPoolCreateInfo info({}, VK_DEVICE_DESCRIPTOR_POOL_SIZE, pool_size);
+                desc_pools.push_back(device->device.createDescriptorPool(info));
+            }
+            const uint32_t remaining_in_pool = VK_DEVICE_DESCRIPTOR_POOL_SIZE - (descriptor_sets.size() % VK_DEVICE_DESCRIPTOR_POOL_SIZE);
+            const uint32_t count = std::min(remaining_in_pool, static_cast<uint32_t>(idx - descriptor_sets.size() + 1));
+            std::vector<vk::DescriptorSetLayout> layouts(count, device->dsl);
+            vk::DescriptorSetAllocateInfo info(desc_pools.back(), count, layouts.data());
+            const std::vector<vk::DescriptorSet> sets = device->device.allocateDescriptorSets(info);
+            descriptor_sets.insert(descriptor_sets.end(), sets.begin(), sets.end());
+        }
+        return descriptor_sets[idx];
+    }
+};
+
+// Phase 3 cache. Two slots (front-half / back-half graphs) + a small sighting
+// tracker: a graph is only recorded once its key has been seen twice, so
+// one-shot graphs (e.g. the back-half graph, whose KV views shift every step)
+// never churn the cache and never pay recording overhead.
+struct vk_graph_replay_cache {
+    std::array<vk_graph_replay_record, 2> records;
+    uint64_t sequence = 0;
+
+    struct sighting {
+        uint64_t key[2];
+        uint32_t count;
+    };
+    std::vector<sighting> sightings;
+    static constexpr uint32_t max_sightings = 6;
+    static constexpr uint32_t promote_threshold = 2;
+
+    vk_graph_replay_record * find(const uint64_t key[2]) {
+        for (auto & rec : records) {
+            if (rec.ctx && rec.key[0] == key[0] && rec.key[1] == key[1]) {
+                return &rec;
+            }
+        }
+        return nullptr;
+    }
+
+    // Returns true once a key has been seen promote_threshold times.
+    bool should_record(const uint64_t key[2]) {
+        for (auto & s : sightings) {
+            if (s.key[0] == key[0] && s.key[1] == key[1]) {
+                s.count++;
+                return s.count >= promote_threshold;
+            }
+        }
+        if (sightings.size() >= max_sightings) {
+            sightings.clear();
+        }
+        sightings.push_back({ { key[0], key[1] }, 1 });
+        return false;
+    }
+
+    vk_graph_replay_record * evict_lru() {
+        uint32_t best = 0;
+        for (uint32_t i = 1; i < records.size(); i++) {
+            if (records[i].ctx == nullptr) {
+                return &records[i];
+            }
+            if (records[best].ctx != nullptr && records[i].last_used_sequence < records[best].last_used_sequence) {
+                best = i;
+            }
+        }
+        return &records[best];
+    }
+
+    void destroy(vk::Device & device) {
+        for (auto & rec : records) {
+            rec.destroy(device);
+        }
+        sightings.clear();
+    }
+};
+
 struct ggml_backend_vk_context {
     std::string name;
 
@@ -2008,6 +2146,12 @@ struct ggml_backend_vk_context {
     std::vector<int> query_node_idx;
     int32_t num_queries {};
     int32_t query_idx {};
+
+    // Phase 3: command-buffer replay (GGML_VK_GRAPH_REPLAY=1)
+    bool graph_replay_enabled {};
+    vk_graph_replay_cache graph_replay_cache;
+    // Non-null while a graph is being recorded into a cache entry.
+    vk_graph_replay_record * graph_replay_active {};
 };
 
 static void * const vk_ptr_base = (void *)(uintptr_t) 0x1000;  // NOLINT
@@ -6352,6 +6496,7 @@ static void ggml_vk_instance_init() {
     vk_perf_logger_enabled = getenv("GGML_VK_PERF_LOGGER") != nullptr;
     vk_perf_logger_concurrent = getenv("GGML_VK_PERF_LOGGER_CONCURRENT") != nullptr;
     vk_enable_sync_logger = getenv("GGML_VK_SYNC_LOGGER") != nullptr;
+    vk_graph_replay_env_enabled = getenv("GGML_VK_GRAPH_REPLAY") != nullptr;
     vk_memory_logger_enabled = getenv("GGML_VK_MEMORY_LOGGER") != nullptr;
     const char* GGML_VK_PIPELINE_STATS = getenv("GGML_VK_PIPELINE_STATS");
     if (GGML_VK_PIPELINE_STATS != nullptr) {
@@ -6562,6 +6707,10 @@ static void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     if (vk_perf_logger_enabled) {
         ctx->perf_logger = std::unique_ptr<vk_perf_logger>(new vk_perf_logger());
     }
+
+    // Phase 3: replay requires the perf logger to be off (query pool
+    // timestamps are incompatible with the recorded stream).
+    ctx->graph_replay_enabled = vk_graph_replay_env_enabled && !vk_perf_logger_enabled;
 
 #ifdef GGML_VULKAN_CHECK_RESULTS
     const char* skip_checks = getenv("GGML_VULKAN_SKIP_CHECKS");
@@ -7087,7 +7236,7 @@ static void ggml_vk_dispatch_pipeline(ggml_backend_vk_context* ctx, vk_context& 
     GGML_ASSERT(pipeline->parameter_count == descriptor_buffer_infos.size());
     GGML_ASSERT(pipeline->push_constant_size == push_constant_size(push_constants));
 
-    vk::DescriptorSet& descriptor_set = ctx->descriptor_sets[ctx->descriptor_set_idx++];
+    vk::DescriptorSet& descriptor_set = ggml_vk_next_descriptor_set(ctx);
     vk::WriteDescriptorSet write_descriptor_set{ descriptor_set, 0, 0, pipeline->parameter_count, vk::DescriptorType::eStorageBuffer, nullptr, descriptor_buffer_infos.begin() };
     ctx->device->device.updateDescriptorSets({ write_descriptor_set }, {});
 
@@ -14079,7 +14228,10 @@ static bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgr
     last_node = true;
 #endif
 
-    if (submit || last_node) {
+    // Phase 3: while recording a graph into a secondary command buffer, the
+    // whole graph is accumulated into one submission and submitted once at the
+    // end (ggml_vk_graph_replay_finalize) — no per-batch submissions.
+    if (!ctx->graph_replay_active && (submit || last_node)) {
         ggml_vk_ctx_end(compute_ctx);
 
         // TODO probably it'd be better to pass a exit_node flag to ggml_vk_compute_forward
@@ -14219,6 +14371,20 @@ static void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_sets.clear();
 
     ctx->compute_cmd_pool.destroy(ctx->device->device);
+    if (ctx->graph_replay_enabled) {
+        for (size_t i = 0; i < ctx->graph_replay_cache.records.size(); i++) {
+            const vk_graph_replay_record & rec = ctx->graph_replay_cache.records[i];
+            if (rec.ctx) {
+                std::cerr << "ggml_vulkan: graph_replay record " << i << ": key=" << std::hex << rec.key[0] << rec.key[1] << std::dec
+                          << " hits=" << rec.hits << " misses=" << rec.misses
+                          << " nodes_buffers_pinned=" << rec.buffers.size()
+                          << " descriptor_sets=" << rec.descriptor_sets.size() << std::endl;
+            } else {
+                std::cerr << "ggml_vulkan: graph_replay record " << i << ": unused" << std::endl;
+            }
+        }
+    }
+    ctx->graph_replay_cache.destroy(ctx->device->device);
     if (ctx->device->async_use_transfer_queue) {
         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
 
@@ -15321,6 +15487,215 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+// ---------------------------------------------------------------------------
+// Phase 3: command-buffer replay
+//
+// ggml_vk_graph_replay_key() captures every piece of node metadata and context
+// state that influences the recorded vkCmd stream: op/type/shapes/strides,
+// device data pointers, view info, op_params, fusion-affecting device flags and
+// the ctx-owned prealloc buffers. If the key matches a previous compute, the
+// encoded stream is guaranteed identical, so a recorded secondary command
+// buffer can be replayed with a single vkCmdExecuteCommands.
+// ---------------------------------------------------------------------------
+
+static void ggml_vk_hash_mix(uint64_t & h, uint64_t v) {
+    h ^= v + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+}
+
+static void ggml_vk_graph_replay_key(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, uint64_t out[2]) {
+    uint64_t h[2] = { 0x243f6a8885a308d3ULL, 0x13198a2e03707344ULL };
+    const auto mix = [&](uint64_t v) {
+        ggml_vk_hash_mix(h[0], v);
+        ggml_vk_hash_mix(h[1], v ^ 0x94d049bb133111ebULL);
+    };
+
+    // Context/device state that affects the encoded stream.
+    mix((uint64_t)(uintptr_t) ctx->device.get());
+    mix(ctx->device->disable_fusion);
+    mix(ctx->device->add_rms_fusion);
+    mix((uint64_t)(uintptr_t) ctx->prealloc_add_rms_partials.get());
+    mix(ctx->prealloc_size_add_rms_partials);
+
+    mix((uint64_t) cgraph->n_nodes);
+    mix((uint64_t) cgraph->n_leafs);
+
+    const auto hash_tensor = [&](const ggml_tensor * t) {
+        if (!t) {
+            mix(~0ULL);
+            return;
+        }
+        mix(t->op);
+        mix(t->type);
+        mix(t->flags);
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            mix(t->ne[i]);
+        }
+        for (int i = 0; i < GGML_MAX_DIMS; i++) {
+            mix(t->nb[i]);
+        }
+        mix((uint64_t)(uintptr_t) t->view_src);
+        mix(t->view_offs);
+        // Device-relative base pointer (buffer + offset are baked into the
+        // recorded descriptor sets / push constants).
+        mix((uint64_t)(uintptr_t) t->data);
+        for (size_t i = 0; i < GGML_MAX_OP_PARAMS / 8; i++) {
+            mix(((const uint64_t *) t->op_params)[i]);
+        }
+    };
+
+    for (int i = 0; i < cgraph->n_leafs; i++) {
+        hash_tensor(cgraph->leafs[i]);
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        hash_tensor(node);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            mix((uint64_t)(uintptr_t) node->src[j]);
+        }
+    }
+
+    out[0] = h[0];
+    out[1] = h[1];
+}
+
+// Pin every device buffer the graph touches so the record stays valid even if
+// a galloc/buffer is freed and a new allocation reuses the VkBuffer handle.
+static void ggml_vk_graph_replay_pin_buffers(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, vk_graph_replay_record * record) {
+    GGML_UNUSED(ctx);
+    const auto collect = [&](const ggml_tensor * t) {
+        if (!t || !t->buffer) {
+            return;
+        }
+        ggml_backend_vk_buffer_context * bctx = (ggml_backend_vk_buffer_context *) t->buffer->context;
+        if (!bctx) {
+            return;
+        }
+        vk_buffer b = bctx->dev_buffer;
+        if (!b) {
+            return;
+        }
+        for (auto & pb : record->buffers) {
+            if (pb == b) {
+                return;
+            }
+        }
+        record->buffers.push_back(b);
+    };
+    for (int i = 0; i < cgraph->n_leafs; i++) {
+        collect(cgraph->leafs[i]);
+    }
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const ggml_tensor * node = cgraph->nodes[i];
+        collect(node);
+        for (int j = 0; j < GGML_MAX_SRC; j++) {
+            collect(node->src[j]);
+        }
+    }
+}
+
+// Set up a cache slot for recording `cgraph`. Allocates the record's command
+// pool + secondary command buffer, begins the buffer, and points ctx's compute
+// context at it so the existing encode loop records into the secondary buffer.
+static vk_graph_replay_record * ggml_vk_graph_replay_begin(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, const uint64_t key[2]) {
+    vk_graph_replay_record * rec = ctx->graph_replay_cache.evict_lru();
+    rec->destroy(ctx->device->device);
+
+    rec->ctx = ctx;
+    rec->key[0] = key[0];
+    rec->key[1] = key[1];
+    rec->hits = 0;
+    rec->misses = 0;
+
+    rec->pool_ctx.q = &ctx->device->compute_queue;
+    vk::CommandPoolCreateInfo pool_info(vk::CommandPoolCreateFlags{}, ctx->device->compute_queue.queue_family_index);
+    rec->pool_ctx.pool = ctx->device->device.createCommandPool(pool_info);
+
+    vk::CommandBufferAllocateInfo alloc_info(rec->pool_ctx.pool, vk::CommandBufferLevel::eSecondary, 1);
+    const std::vector<vk::CommandBuffer> buffers = ctx->device->device.allocateCommandBuffers(alloc_info);
+    rec->cmd.buf = buffers.front();
+    rec->cmd.use_counter = 0;
+    rec->cmd.in_use = false;
+    // Secondary command buffers require a valid inheritance info
+    // (VUID-vkBeginCommandBuffer-commandBuffer-00051). Compute-only buffer:
+    // render pass / framebuffer stay VK_NULL_HANDLE.
+    vk::CommandBufferInheritanceInfo inheritance_info{};
+    vk::CommandBufferBeginInfo begin_info{ vk::CommandBufferUsageFlagBits::eSimultaneousUse, &inheritance_info };
+    rec->cmd.buf.begin(begin_info);
+
+    // The recording compute context. The current submission's buffer is the
+    // record's secondary command buffer; everything the op encoders record
+    // lands there instead of a primary buffer from the compute pool.
+    ctx->descriptor_set_idx = 0;
+    vk_context rec_ctx = ggml_vk_create_context(ctx, rec->pool_ctx);
+    rec_ctx->seqs.emplace_back(1);
+    rec_ctx->s = &rec_ctx->seqs.back().front();
+    rec_ctx->s->buffer = &rec->cmd;
+    ctx->compute_ctx = rec_ctx;
+
+    ggml_vk_graph_replay_pin_buffers(ctx, cgraph, rec);
+    return rec;
+}
+
+// Finish recording: snapshot host-side staging, end the secondary buffer, and
+// commit the record to the cache.
+static void ggml_vk_graph_replay_finalize(ggml_backend_vk_context * ctx, vk_graph_replay_record * rec) {
+    vk_context rec_ctx = ctx->compute_ctx.lock();
+
+    rec->in_memcpys = std::move(rec_ctx->in_memcpys);
+    rec->memsets = std::move(rec_ctx->memsets);
+    rec_ctx->in_memcpys.clear();
+    rec_ctx->memsets.clear();
+
+    ggml_vk_ctx_end(rec_ctx);
+    rec_ctx->s = nullptr;
+    ctx->compute_ctx.reset();
+
+    ctx->graph_replay_active = nullptr;
+    rec->misses++;
+    rec->last_used_sequence = ++ctx->graph_replay_cache.sequence;
+}
+
+// Replay a recorded graph: submit pending transfer work, then submit a single
+// primary command buffer whose only command is vkCmdExecuteCommands(recorded).
+// Host-side staging (in_memcpys/memsets) is re-run before the submit, exactly
+// as the non-replay path does it per batch.
+static void ggml_vk_graph_replay_execute(ggml_backend_vk_context * ctx, vk_graph_replay_record * record) {
+    ggml_vk_submit_transfer_ctx(ctx);
+
+    vk_context exec_ctx = ggml_vk_create_context(ctx, ctx->compute_cmd_pool);
+    ggml_vk_ctx_begin(ctx->device, exec_ctx);
+
+    if (ctx->device->async_use_transfer_queue && ctx->transfer_semaphore_last_submitted < ctx->transfer_semaphore.value) {
+        exec_ctx->s->wait_semaphores.push_back(ctx->transfer_semaphore);
+        ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+    }
+
+    exec_ctx->s->buffer->buf.executeCommands(record->cmd.buf);
+
+    ggml_vk_ctx_end(exec_ctx);
+
+    for (auto & cpy : record->in_memcpys) {
+        memcpy(cpy.dst, cpy.src, cpy.n);
+    }
+    for (auto & mset : record->memsets) {
+        memset(mset.dst, mset.val, mset.n);
+    }
+
+    ggml_vk_submit(exec_ctx, {});
+    ctx->submit_pending = true;
+}
+
+// Descriptor-set allocation choke point: during replay recording, sets are
+// allocated from (and owned by) the active record; otherwise the global
+// reusable pool is used (unchanged behavior).
+static vk::DescriptorSet & ggml_vk_next_descriptor_set(ggml_backend_vk_context * ctx) {
+    if (ctx->graph_replay_active) {
+        return ctx->graph_replay_active->get_descriptor_set(ctx->device, ctx->descriptor_set_idx++);
+    }
+    GGML_ASSERT(ctx->descriptor_set_idx < ctx->descriptor_sets.size());
+    return ctx->descriptor_sets[ctx->descriptor_set_idx++];
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -15330,6 +15705,34 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         dul.pLabelName = "ggml_backend_vk_graph_compute";
         dul.color = std::array<float,4>{1.0f, 1.0f, 1.0f, 1.0f};
         vk_instance.pfn_vkQueueBeginDebugUtilsLabelEXT(ctx->device->compute_queue.queue, reinterpret_cast<VkDebugUtilsLabelEXT*>(&dul));
+    }
+
+    // Phase 3: command-buffer replay fast path (GGML_VK_GRAPH_REPLAY=1).
+    // The key is computed before anything else so a cache hit skips the whole
+    // encode loop (node traversal, fusion scan, descriptor writes, vkCmd*
+    // recording) and submits a single vkCmdExecuteCommands per graph compute.
+    // Graphs are recorded only after their key has been seen twice, so
+    // one-shot graphs never churn the cache.
+    if (ctx->graph_replay_enabled && !vk_perf_logger_enabled) {
+        uint64_t key[2];
+        ggml_vk_graph_replay_key(ctx, cgraph, key);
+
+        vk_graph_replay_record * rec = ctx->graph_replay_cache.find(key);
+        if (rec) {
+            rec->hits++;
+            rec->last_used_sequence = ++ctx->graph_replay_cache.sequence;
+            VK_LOG_DEBUG("graph_replay HIT (" << cgraph->n_nodes << " nodes, hits=" << rec->hits << ", misses=" << rec->misses << ")");
+            ggml_vk_graph_replay_execute(ctx, rec);
+            return GGML_STATUS_SUCCESS;
+        }
+
+        if (ctx->graph_replay_cache.should_record(key)) {
+            // Second sighting of an identical key: record once, then replay.
+            VK_LOG_DEBUG("graph_replay MISS->RECORD (" << cgraph->n_nodes << " nodes)");
+            ctx->graph_replay_active = ggml_vk_graph_replay_begin(ctx, cgraph, key);
+        } else {
+            VK_LOG_DEBUG("graph_replay first sighting, not recorded (" << cgraph->n_nodes << " nodes)");
+        }
     }
 
     ctx->prealloc_size_add_rms_partials_offset = 0;
@@ -15670,6 +16073,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     ctx->last_total_mul_mat_bytes = total_mul_mat_bytes;
+
+    // Phase 3: finish recording a graph into a secondary command buffer and
+    // execute it for the first time. Subsequent computes of the same graph hit
+    // the fast path above.
+    if (ctx->graph_replay_active) {
+        vk_graph_replay_record * rec = ctx->graph_replay_active;
+        ggml_vk_graph_replay_finalize(ctx, rec);
+        ggml_vk_graph_replay_execute(ctx, rec);
+    }
 
     if (vk_perf_logger_enabled) {
         // End the command buffer and submit/wait
