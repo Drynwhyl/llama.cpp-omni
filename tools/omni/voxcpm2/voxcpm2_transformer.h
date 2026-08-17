@@ -63,6 +63,15 @@ struct VoxCPM2TransformerLayerWeights {
     ggml_tensor * ffn_gate  = nullptr;
     ggml_tensor * ffn_up    = nullptr;
     ggml_tensor * ffn_down  = nullptr;
+
+    // Fused QKV projection weight (Phase 2): byte-exact concatenation of the
+    // per-row projection matrices, precomputed once at load time so the decode
+    // graph issues one MUL_MAT instead of three. Rows are ordered [wq | wk | wv],
+    // so each output row of the fused MUL_MAT is bit-identical to the
+    // corresponding separate MUL_MAT's row. (The analogous gate|up fusion was
+    // rejected: the ggml-vulkan elementwise MUL computes wrong values on strided
+    // views, so the MLP keeps separate gate/up projections.)
+    ggml_tensor * wqkv = nullptr;  // [hidden, (n_heads + 2*n_kv_heads)*head_dim]
 };
 
 struct VoxCPM2TransformerWeights {
@@ -70,9 +79,19 @@ struct VoxCPM2TransformerWeights {
     ggml_tensor *                               freq_factors = nullptr;  // [head_dim/2] for LongRoPE, can be null
     ggml_context *                              aux_ctx      = nullptr;  // owner ctx for freq_factors
     ggml_backend_buffer_t                       aux_buf      = nullptr;  // backend buffer for freq_factors
+    ggml_context *                              fused_ctx    = nullptr;  // owner ctx for fused weights
+    ggml_backend_buffer_t                       fused_buf    = nullptr;  // backend buffer for fused weights
     std::vector<VoxCPM2TransformerLayerWeights> layers;
 
     ~VoxCPM2TransformerWeights() {
+        if (fused_buf) {
+            ggml_backend_buffer_free(fused_buf);
+            fused_buf = nullptr;
+        }
+        if (fused_ctx) {
+            ggml_free(fused_ctx);
+            fused_ctx = nullptr;
+        }
         if (aux_buf) {
             ggml_backend_buffer_free(aux_buf);
             aux_buf = nullptr;
@@ -132,6 +151,12 @@ bool voxcpm2_bind_transformer_weights(const std::unordered_map<std::string, ggml
                                       const std::string &                                    prefix,
                                       VoxCPM2TransformerConfig &                             cfg,
                                       VoxCPM2TransformerWeights &                            weights);
+
+// Phase 2: precompute the fused QKV projection weight (wqkv) by
+// byte-concatenating the per-row projection tensors on the host (one-time at
+// load). Falls back gracefully if fusion is not possible; returns true if the
+// fused tensor was built. Numerics are bit-identical to the separate MUL_MATs.
+bool voxcpm2_transformer_build_fused_weights(VoxCPM2TransformerWeights & weights, ggml_backend_t backend);
 
 ggml_tensor * voxcpm2_add_bias(ggml_context * ctx, ggml_tensor * output, ggml_tensor * bias);
 

@@ -81,13 +81,36 @@ static ggml_tensor * attention_forward(ggml_context *                         ct
                                        ggml_tensor *                          attention_mask,
                                        const VoxCPM2TransformerLayerWeights & lw,
                                        int                                    n_tokens) {
-    ggml_tensor * q = ggml_mul_mat(ctx, lw.wq, hidden);
-    ggml_tensor * k = ggml_mul_mat(ctx, lw.wk, hidden);
-    ggml_tensor * v = ggml_mul_mat(ctx, lw.wv, hidden);
+    ggml_tensor * q = nullptr;
+    ggml_tensor * k = nullptr;
+    ggml_tensor * v = nullptr;
+    if (lw.wqkv) {
+        // Fused QKV projection (Phase 2): one MUL_MAT over [wq | wk | wv]. The
+        // output rows are ordered [q | k | v]; each row is bit-identical to the
+        // separate MUL_MAT's row, so splitting with strided views changes
+        // nothing. Views are built directly in the [head_dim, n_heads, seq]
+        // layout (reshape_3d would require contiguity, which row-block views of
+        // the fused output do not have); rope/permute consume strided inputs.
+        const int64_t seq_tokens = hidden->ne[1];
+        const int64_t q_rows     = lw.wq->ne[1];
+        const int64_t k_rows     = lw.wk->ne[1];
+        const int64_t hd         = cfg.head_dim;
+        ggml_tensor * qkv        = ggml_mul_mat(ctx, lw.wqkv, hidden);  // [q_rows+k_rows+v_rows, seq]
+        q                         = ggml_view_3d(ctx, qkv, hd, cfg.n_heads, seq_tokens, hd * sizeof(float),
+                                                 qkv->nb[1], 0);
+        k                         = ggml_view_3d(ctx, qkv, hd, cfg.n_kv_heads, seq_tokens, hd * sizeof(float),
+                                                 qkv->nb[1], static_cast<size_t>(q_rows) * qkv->nb[0]);
+        v                         = ggml_view_3d(ctx, qkv, hd, cfg.n_kv_heads, seq_tokens, hd * sizeof(float),
+                                                 qkv->nb[1], static_cast<size_t>(q_rows + k_rows) * qkv->nb[0]);
+    } else {
+        q = ggml_mul_mat(ctx, lw.wq, hidden);
+        k = ggml_mul_mat(ctx, lw.wk, hidden);
+        v = ggml_mul_mat(ctx, lw.wv, hidden);
 
-    q = ggml_reshape_3d(ctx, q, cfg.head_dim, cfg.n_heads, n_tokens);
-    k = ggml_reshape_3d(ctx, k, cfg.head_dim, cfg.n_kv_heads, n_tokens);
-    v = ggml_reshape_3d(ctx, v, cfg.head_dim, cfg.n_kv_heads, n_tokens);
+        q = ggml_reshape_3d(ctx, q, cfg.head_dim, cfg.n_heads, n_tokens);
+        k = ggml_reshape_3d(ctx, k, cfg.head_dim, cfg.n_kv_heads, n_tokens);
+        v = ggml_reshape_3d(ctx, v, cfg.head_dim, cfg.n_kv_heads, n_tokens);
+    }
 
     q = apply_rope(ctx, cfg, weights, q, positions, n_tokens);
     k = apply_rope(ctx, cfg, weights, k, positions, n_tokens);
@@ -117,6 +140,11 @@ static ggml_tensor * attention_forward(ggml_context *                         ct
 }
 
 static ggml_tensor * mlp_forward(ggml_context * ctx, ggml_tensor * hidden, const VoxCPM2TransformerLayerWeights & lw) {
+    // Phase 2 note: a fused [ffn_gate | ffn_up] MUL_MAT followed by
+    // silu/mul on row-block views was tested and REJECTED: the ggml-vulkan
+    // elementwise MUL produces incorrect values when an operand is a strided
+    // view of a larger tensor (verified empirically), so the fused path is not
+    // byte-identical. Keep the separate gate/up projections.
     ggml_tensor * gate  = ggml_mul_mat(ctx, lw.ffn_gate, hidden);
     ggml_tensor * up    = ggml_mul_mat(ctx, lw.ffn_up, hidden);
     gate                = ggml_silu(ctx, gate);
@@ -514,6 +542,93 @@ bool voxcpm2_bind_transformer_weights(const std::unordered_map<std::string, ggml
     }
 
     return true;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2: fused QKV projection weight
+//
+// Precomputes, once at load time, the byte-concatenation of the Q/K/V
+// projection matrices so the decode graph issues ONE MUL_MAT per attention
+// block instead of three. A row of the fused weight tensor is bit-identical to
+// the corresponding source row (Q8_0 rows are copied byte-for-byte and each row
+// keeps its own 32-element quantization blocks), so every fused MUL_MAT output
+// row equals the separate MUL_MAT's row — numerics are unchanged. The fused
+// output is split with strided views that feed ROPE (stride-safe); the
+// analogous gate|up fusion was rejected because ggml-vulkan's elementwise MUL
+// computes wrong values on strided views.
+// ---------------------------------------------------------------------------
+
+static bool concat_rows_into(ggml_tensor * dst, const std::vector<ggml_tensor *> & srcs) {
+    std::vector<uint8_t> data(ggml_nbytes(dst));
+    size_t               off = 0;
+    for (const ggml_tensor * s : srcs) {
+        const size_t bytes = ggml_nbytes(s);
+        if (off + bytes > data.size()) {
+            return false;
+        }
+        ggml_backend_tensor_get(s, data.data() + off, 0, bytes);
+        off += bytes;
+    }
+    ggml_backend_tensor_set(dst, data.data(), 0, data.size());
+    return true;
+}
+
+bool voxcpm2_transformer_build_fused_weights(VoxCPM2TransformerWeights & weights, ggml_backend_t backend) {
+    // Clear any previous fused state (reload path).
+    if (weights.fused_buf) {
+        ggml_backend_buffer_free(weights.fused_buf);
+        weights.fused_buf = nullptr;
+    }
+    if (weights.fused_ctx) {
+        ggml_free(weights.fused_ctx);
+        weights.fused_ctx = nullptr;
+    }
+    for (auto & lw : weights.layers) {
+        lw.wqkv = nullptr;
+    }
+
+    const size_t n_layers = weights.layers.size();
+    if (!backend || n_layers == 0) {
+        return false;
+    }
+    const VoxCPM2TransformerLayerWeights & first = weights.layers.front();
+    if (!first.wq || !first.wk || !first.wv) {
+        return false;
+    }
+
+    ggml_init_params params{};
+    params.mem_size   = (n_layers + 4) * ggml_tensor_overhead();
+    params.mem_buffer = nullptr;
+    params.no_alloc   = true;
+    weights.fused_ctx = ggml_init(params);
+    if (!weights.fused_ctx) {
+        return false;
+    }
+
+    for (auto & lw : weights.layers) {
+        const int64_t hidden = lw.wq->ne[0];
+        const int64_t q_rows = lw.wq->ne[1];
+        const int64_t k_rows = lw.wk->ne[1];
+        const int64_t v_rows = lw.wv->ne[1];
+        lw.wqkv = ggml_new_tensor_2d(weights.fused_ctx, lw.wq->type, hidden, q_rows + k_rows + v_rows);
+    }
+
+    weights.fused_buf = ggml_backend_alloc_ctx_tensors(weights.fused_ctx, backend);
+    if (!weights.fused_buf) {
+        ggml_free(weights.fused_ctx);
+        weights.fused_ctx = nullptr;
+        for (auto & lw : weights.layers) {
+            lw.wqkv = nullptr;
+        }
+        return false;
+    }
+    ggml_backend_buffer_set_usage(weights.fused_buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    bool ok = true;
+    for (auto & lw : weights.layers) {
+        ok &= concat_rows_into(lw.wqkv, { lw.wq, lw.wk, lw.wv });
+    }
+    return ok;
 }
 
 ggml_tensor * voxcpm2_add_bias(ggml_context * ctx, ggml_tensor * output, ggml_tensor * bias) {

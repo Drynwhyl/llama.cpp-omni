@@ -74,6 +74,12 @@ bool LocEncModel::bind_from_store() {
             voxcpm2_load_rope_factors(*store), backend, &weights.transformer.aux_ctx, &weights.transformer.aux_buf);
     }
 
+    // Phase 2: fused qkv projection weight (bit-identical, fewer MUL_MAT
+    // dispatches in the decode graph).
+    if (!voxcpm2_transformer_build_fused_weights(weights.transformer, backend)) {
+        LOG_WRN("LocEncModel: fused qkv projection weight unavailable, using separate projections\n");
+    }
+
     config.feat_dim = static_cast<int>(weights.in_proj_weight ? weights.in_proj_weight->ne[0] : config.feat_dim);
     return validate_weights();
 }
