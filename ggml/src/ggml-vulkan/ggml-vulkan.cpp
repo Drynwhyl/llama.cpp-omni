@@ -10929,7 +10929,12 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
         } break;
     case GGML_OP_CONV_TRANSPOSE_1D:
         {
-            elements = {uint32_t(src0->ne[1]), 1, 1}; // parallelize in {Cout, 1, 1}
+            // Each thread computes s0 outputs of one output channel, so the
+            // number of threads is ceil(KL/s0) * Cout (not just Cout).
+            const uint32_t s0 = dst->op_params[0];
+            const uint32_t per_co = (uint32_t(dst->ne[0]) + s0 - 1) / s0;
+            const uint32_t threads = per_co * uint32_t(src0->ne[1]);
+            elements = {(threads + 127) / 128, 1, 1};
         } break;
     case GGML_OP_POOL_2D:
         {
