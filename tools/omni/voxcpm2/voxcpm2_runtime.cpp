@@ -62,6 +62,9 @@ constexpr size_t kSmallGraphNodes  = 8192;    // simple projections
 constexpr size_t kMediumGraphNodes = 65536;   // 8-layer transformer / FSQ
 constexpr size_t kLargeGraphNodes  = 262144;  // 10-step CFM (4462 nodes observed) + AudioVAE
 
+// Upper bound on CFM timesteps for the precomputed time-embedding table.
+constexpr int kMaxTimeTableSteps = 512;
+
 struct GgmlContextGuard {
     ggml_context * ctx = nullptr;
 
@@ -544,8 +547,10 @@ void VoxCPM2Runtime::DeviceState::free() {
     base_hidden     = nullptr;
     embed_staging   = nullptr;
     pool            = nullptr;
+    time_table      = nullptr;
     pool_capacity   = 0;
     pool_count      = 0;
+    time_table_steps = 0;
 }
 
 VoxCPM2Runtime::VoxCPM2Runtime() : rng(0) {}
@@ -1103,7 +1108,7 @@ bool VoxCPM2Runtime::init_device_state() {
     const int pool_capacity = 4096;  // upper bound for max_steps (default 200, auto up to 2000)
 
     ggml_init_params params{};
-    params.mem_size   = 8 * ggml_tensor_overhead();
+    params.mem_size   = 16 * ggml_tensor_overhead();
     params.mem_buffer = nullptr;
     params.no_alloc   = true;
     dev.ctx = ggml_init(params);
@@ -1117,6 +1122,7 @@ bool VoxCPM2Runtime::init_device_state() {
     dev.base_hidden     = ggml_new_tensor_1d(dev.ctx, GGML_TYPE_F32, hidden);
     dev.embed_staging   = ggml_new_tensor_1d(dev.ctx, GGML_TYPE_F32, hidden);
     dev.pool            = ggml_new_tensor_3d(dev.ctx, GGML_TYPE_F32, fdim, psize, pool_capacity);
+    dev.time_table      = ggml_new_tensor_2d(dev.ctx, GGML_TYPE_F32, loc_dit.config.transformer.hidden_size, kMaxTimeTableSteps);
     dev.pool_capacity   = pool_capacity;
 
     dev.buf = ggml_backend_alloc_ctx_tensors(dev.ctx, backend);
@@ -1134,10 +1140,97 @@ bool VoxCPM2Runtime::init_device_state() {
     return true;
 }
 
+bool VoxCPM2Runtime::build_time_table(int n_steps, float sway_coef) {
+    if (n_steps <= 0) {
+        return fail("build_time_table: n_steps must be positive");
+    }
+    if (n_steps > kMaxTimeTableSteps) {
+        return fail("build_time_table: n_steps exceeds kMaxTimeTableSteps");
+    }
+    if (dev.time_table_steps == n_steps) {
+        return true;  // already built for this n_steps
+    }
+
+    const int hidden = loc_dit.config.transformer.hidden_size;
+
+    ggml_init_params params{};
+    params.mem_size   = 64ull * 1024 * 1024;
+    params.mem_buffer = nullptr;
+    params.no_alloc   = true;
+    ggml_context * ctx = ggml_init(params);
+    if (!ctx) {
+        return fail("failed to create time table context");
+    }
+
+    const std::vector<float> t_span = cfm_solver.build_timesteps(n_steps, sway_coef);
+    float                    t      = t_span[0];
+    float                    dt     = t_span[0] - t_span[1];
+
+    // Replicate the exact t progression of UnifiedCFMSolver::solve: step i uses
+    // t = t_span[i-1] evolved by the same float operations (t -= dt). This keeps
+    // the precomputed embeddings bit-identical to the in-graph chain.
+    ggml_tensor * zero_scalar = ggml_arange(ctx, 0.0f, 1.0f, 1.0f);
+    ggml_tensor * delta_zero  = loc_dit.build_delta_time_embedding(ctx, zero_scalar);
+
+    std::vector<ggml_tensor *> cols;
+    cols.reserve(static_cast<size_t>(n_steps));
+    for (int step = 1; step <= n_steps; ++step) {
+        ggml_tensor * t_scalar = ggml_arange(ctx, t, t + 1.0f, 1.0f);
+        ggml_tensor * emb      = loc_dit.build_time_embedding(ctx, t_scalar);  // [hidden] 1D
+        emb                    = ggml_add(ctx, emb, delta_zero);               // same as compute_velocity_with_cfg
+        emb                    = ggml_reshape_2d(ctx, emb, hidden, 1);         // [hidden, 1]
+        cols.push_back(emb);
+
+        t -= dt;
+        if (step < n_steps) {
+            dt = t - t_span[static_cast<size_t>(step + 1)];
+        }
+    }
+
+    ggml_tensor * table = cols[0];
+    for (int i = 1; i < n_steps; ++i) {
+        table = ggml_concat(ctx, table, cols[i], 1);  // [hidden, n_steps]
+    }
+
+    ggml_cgraph * graph = ggml_new_graph_custom(ctx, 65536, false);
+    ggml_set_output(table);
+    ggml_build_forward_expand(graph, table);
+
+    ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors(ctx, backend);
+    if (!buf) {
+        ggml_free(ctx);
+        return fail("failed to allocate time table buffer");
+    }
+
+    if (ggml_backend_graph_compute(backend, graph) != GGML_STATUS_SUCCESS) {
+        ggml_backend_buffer_free(buf);
+        ggml_free(ctx);
+        return fail("time table compute failed");
+    }
+
+    GGML_ASSERT(ggml_nelements(table) <= ggml_nelements(dev.time_table));
+    // One-shot host round-trip: the table is tiny (hidden x n_steps) and built
+    // once per (n_steps, sway_coef) — never re-uploaded per patch.
+    std::vector<float> tmp(static_cast<size_t>(hidden) * n_steps);
+    ggml_backend_tensor_get(table, tmp.data(), 0, tmp.size() * sizeof(float));
+    ggml_backend_tensor_set(dev.time_table, tmp.data(), 0, tmp.size() * sizeof(float));
+
+    ggml_backend_buffer_free(buf);
+    ggml_free(ctx);
+
+    dev.time_table_steps = n_steps;
+    LOG_INF("VoxCPM2Runtime: precomputed time table (%d steps x %d hidden)\n", n_steps, hidden);
+    return true;
+}
+
 bool VoxCPM2Runtime::ensure_decode_front_half_graph(int n_timesteps, float cfg_value) {
     if (cached_front_half.graph && cached_front_half.cached_timesteps == n_timesteps &&
         cached_front_half.cached_cfg == cfg_value) {
         return true;
+    }
+
+    if (!build_time_table(n_timesteps, cfm_solver.config.sway_sampling_coef)) {
+        return false;
     }
 
     cached_front_half.free_graph();
@@ -1171,7 +1264,7 @@ bool VoxCPM2Runtime::ensure_decode_front_half_graph(int n_timesteps, float cfg_v
     // CFM solve (all Euler steps in one graph)
     ggml_tensor * patch = cfm_solver.solve(ctx, cached_front_half.noise_input, mu, cached_front_half.cond_input,
                                            loc_dit, n_timesteps, cfg_value, 1.0f, cfm_solver.config.sway_sampling_coef,
-                                           cfm_solver.config.use_cfg_zero_star, nullptr);
+                                           cfm_solver.config.use_cfg_zero_star, dev.time_table);
     cached_front_half.patch_output = patch;
 
     // LocEnc + enc_to_lm

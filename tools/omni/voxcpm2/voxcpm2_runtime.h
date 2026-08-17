@@ -183,9 +183,11 @@ struct VoxCPM2Runtime {
         ggml_tensor * base_hidden     = nullptr;  // [hidden] F32 — BaseLM hidden state (FSQ input)
         ggml_tensor * embed_staging   = nullptr;  // [hidden] F32 — front-half current_embed staging (leaf for back-half)
         ggml_tensor * pool            = nullptr;  // [feat_dim, patch_size, capacity] F32
+        ggml_tensor * time_table      = nullptr;  // [hidden, max_steps] F32 — precomputed CFM timestep embeddings
 
         int pool_capacity = 0;
         int pool_count    = 0;  // patches written to the pool
+        int time_table_steps = 0;  // n_steps the time_table was built for
 
         void free();
     } dev;
@@ -239,6 +241,10 @@ struct VoxCPM2Runtime {
                                                const VoxCPM2GenerateParams & params,
                                                VoxCPM2DecodeStepResult &     result);
     bool                 ensure_decode_front_half_graph(int n_timesteps, float cfg_value);
+    // Precompute the per-timestep time embeddings (hidden x n_steps table) on
+    // the device once per (n_steps, sway_coef); the CFM solver then reads them
+    // via views instead of rebuilding the sinusoidal chain per patch.
+    bool                 build_time_table(int n_steps, float sway_coef);
     // Combined "decode_back_half" graph: FSQ(base_hidden) -> residual fusion ->
     // ResidualLM forward step, with device-tensor inputs (views of the device
     // staging buffers) and device-tensor outputs (persistent lm_hidden /
