@@ -186,6 +186,43 @@ void ggml_cuda_op_silu(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_silu>(ctx, dst);
 }
 
+// Fused MLP gating: dst[i] = silu(a[i]) * a[i + ne0] for a contiguous
+// [2*ne0, ne1, ...] input (mirrors silu_mul.comp bit-exactly: same silu
+// expression, same two values multiplied).
+static __global__ void silu_mul_op_kernel(const float * x, float * dst, const int k, const int ne0) {
+    ggml_cuda_pdl_lc();
+    const int i = blockDim.x*blockIdx.x + threadIdx.x;
+
+    if (i >= k) {
+        return;
+    }
+
+    ggml_cuda_pdl_sync();
+    const int col = i / ne0;
+    const int row = i % ne0;
+    const int src = col * (2 * ne0) + row;
+    const float xi = x[src];
+    dst[i] = ggml_cuda_op_silu_single(xi) * x[src + ne0];
+}
+
+void ggml_cuda_op_silu_mul(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    const ggml_tensor * src0 = dst->src[0];
+    const float * src0_d = (const float *) src0->data;
+    float * dst_d = (float *) dst->data;
+    cudaStream_t stream = ctx.stream();
+
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+    GGML_ASSERT(ggml_is_contiguous(src0));
+    GGML_ASSERT((src0->ne[0] % 2) == 0);
+
+    const int k = (int) ggml_nelements(dst);
+    const int ne0 = (int) dst->ne[0];
+    const int num_blocks = (k + CUDA_NEG_BLOCK_SIZE - 1) / CUDA_NEG_BLOCK_SIZE;
+    const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params((dim3)num_blocks, CUDA_NEG_BLOCK_SIZE, 0, stream);
+    ggml_cuda_kernel_launch(silu_mul_op_kernel, launch_params, src0_d, dst_d, k, ne0);
+}
+
 void ggml_cuda_op_tanh(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_op_unary<op_tanh>(ctx, dst);
 }
