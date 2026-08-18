@@ -180,6 +180,9 @@ static void ggml_vk_destroy_pipeline(vk::Device& device, vk_pipeline& pipeline);
 struct vk_matmul_pipeline_struct {
     vk_pipeline l, m, s;
     vk_pipeline a_l, a_m, a_s;
+    // Phase 6 skinny-N tile (BM32 x BN24) for small-N quantized matmuls.
+    // Only created for types where it pays off (currently Q8_0); nullptr otherwise.
+    vk_pipeline skinny, a_skinny;
     // Returns true when all unaligned pipelines are null.
     // We only check for unaligned variants since one of the unaligned pipelines must exist
     // while aligned pipelines are optional
@@ -4374,6 +4377,25 @@ static void ggml_vk_load_shaders(vk_device& device) {
         CREATE_MM2(GGML_TYPE_Q5_1, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q5_1], matmul_q5_1_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, , 0);
         CREATE_MM2(GGML_TYPE_Q8_0, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q8_0], matmul_q8_0_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, , 0);
 
+        // Phase 6: skinny-N tile (BM32 x BN24, single warp, WNITER=3, WMITER=1).
+        // Measured on MI25/gfx900 (N=22 DiT shapes): -10..-17% vs the 32x32 s tile
+        // (22/24 = 92% useful n-columns vs 22/32 = 69%). Additive entries only —
+        // existing pipelines are not modified. Derived from s_warptile_mmq with
+        // BN 32->24, WN 32->24, WMITER 2->1 (WNITER becomes 3).
+        {
+            const std::array<uint32_t, 3> skinny_mmq_wg_denoms = { 32, 24, 1 };
+            std::vector<uint32_t> skinny_warptile_mmq(s_warptile_mmq.begin(), s_warptile_mmq.end());
+            skinny_warptile_mmq[2] = 24;  // BN
+            skinny_warptile_mmq[5] = 24;  // WN
+            skinny_warptile_mmq[6] = 1;   // WMITER
+            if (device->mul_mat_s[GGML_TYPE_Q8_0]) {
+                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_mat[GGML_TYPE_Q8_0].f32acc->skinny, "matmul_q8_0_f32_skinny", matmul_q8_0_f32_len, matmul_q8_0_f32_data, "main", 3, sizeof(vk_mat_mat_push_constants), skinny_mmq_wg_denoms, skinny_warptile_mmq, 1, false, false, 0);
+                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_mat[GGML_TYPE_Q8_0].f32acc->a_skinny, "matmul_q8_0_f32_aligned_skinny", matmul_q8_0_f32_aligned_len, matmul_q8_0_f32_aligned_data, "main", 3, sizeof(vk_mat_mat_push_constants), skinny_mmq_wg_denoms, skinny_warptile_mmq, s_align, false, false, 0);
+                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_mat[GGML_TYPE_Q8_0].f16acc->skinny, "matmul_q8_0_f32_f16acc_skinny", matmul_q8_0_f32_f16acc_len, matmul_q8_0_f32_f16acc_data, "main", 3, sizeof(vk_mat_mat_push_constants), skinny_mmq_wg_denoms, skinny_warptile_mmq, 1, false, false, 0);
+                ggml_vk_create_pipeline(device, device->pipeline_dequant_mul_mat_mat[GGML_TYPE_Q8_0].f16acc->a_skinny, "matmul_q8_0_f32_aligned_f16acc_skinny", matmul_q8_0_f32_aligned_f16acc_len, matmul_q8_0_f32_aligned_f16acc_data, "main", 3, sizeof(vk_mat_mat_push_constants), skinny_mmq_wg_denoms, skinny_warptile_mmq, s_align, false, false, 0);
+            }
+        }
+
         CREATE_MM2(GGML_TYPE_Q2_K, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q2_K], matmul_q2_k_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, , 0);
         CREATE_MM2(GGML_TYPE_Q3_K, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q3_K], matmul_q3_k_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, , 0);
         CREATE_MM2(GGML_TYPE_Q4_K, pipeline_dequant_mul_mat_mat[GGML_TYPE_Q4_K], matmul_q4_k_f32, mmq_wg_denoms, warptile_mmq, vk_mat_mat_push_constants, 3, , 0);
@@ -7883,6 +7905,14 @@ static vk_pipeline ggml_vk_guess_matmul_pipeline(ggml_backend_vk_context * ctx, 
             return aligned ? mmp->a_m : mmp->m;
         }
         return aligned ? mmp->a_s : mmp->s;
+    }
+
+    // Phase 6: skinny-N tile. For n <= 24 a single BN=24 tile wastes at most
+    // 2/24 n-columns, while the BN=32 s tile wastes 10/32 at n=22. Only used
+    // when the skinny pipeline exists for this type (Q8_0); everything else
+    // falls through to the original rules unchanged.
+    if (n <= 24 && (aligned ? mmp->a_skinny : mmp->skinny) != nullptr) {
+        return aligned ? mmp->a_skinny : mmp->skinny;
     }
 
     if ((mm_s && (m <= 32 || n <= 32)) || (!mm_m && !mm_l)) {
