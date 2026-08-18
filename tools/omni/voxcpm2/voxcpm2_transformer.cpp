@@ -144,20 +144,13 @@ static ggml_tensor * mlp_forward(ggml_context * ctx, ggml_tensor * hidden, const
         // Fused gate+up: one MUL_MAT over [ffn_gate | ffn_up]. Rows
         // [0, inter) are gate, [inter, 2*inter) are up — each output row is
         // bit-identical to the separate MUL_MAT's row.
-        const int64_t seq_tokens = hidden->ne[1];
-        const int64_t inter      = lw.ffn_gate->ne[1];
-        ggml_tensor * fused      = ggml_mul_mat(ctx, lw.ffn_gate_up, hidden);  // [2*inter, seq]
-        // SILU must not be applied to a strided view: the specialized unary
-        // shaders (silu.comp etc.) index linearly and ignore nb strides. Apply
-        // silu to the whole contiguous fused output instead; the gate half of
-        // silu(fused) equals silu(gate) elementwise. The gate/up splits below
-        // are strided views feeding the generic binary MUL, which is
-        // stride-aware (verified bit-identical).
-        ggml_tensor * gate_silu = ggml_silu(ctx, fused);  // [2*inter, seq]
-        ggml_tensor * gate      = ggml_view_2d(ctx, gate_silu, inter, seq_tokens, gate_silu->nb[1], 0);
-        ggml_tensor * up        = ggml_view_2d(ctx, fused, inter, seq_tokens, fused->nb[1],
-                                               static_cast<size_t>(inter) * fused->nb[0]);
-        ggml_tensor * gated_up  = ggml_mul(ctx, gate, up);
+        ggml_tensor * fused = ggml_mul_mat(ctx, lw.ffn_gate_up, hidden);  // [2*inter, seq]
+        // Fused silu+mul: gated_up[i] = silu(fused[i]) * fused[i + inter].
+        // Bit-exact with the separate silu(fused) + strided-view mul path
+        // (same silu expression, same values multiplied), one dispatch instead
+        // of two. The fused MUL_MAT output is contiguous, which the kernel
+        // requires.
+        ggml_tensor * gated_up = ggml_silu_mul(ctx, fused);  // [inter, seq]
         return ggml_mul_mat(ctx, lw.ffn_down, gated_up);
     }
 

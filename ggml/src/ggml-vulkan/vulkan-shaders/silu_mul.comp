@@ -1,0 +1,32 @@
+#version 450
+
+#include "generic_head.glsl"
+#include "types.glsl"
+
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 512, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer X {A_TYPE data_a[];};
+layout (binding = 1) writeonly buffer D {D_TYPE data_d[];};
+
+// Fused MLP gating: dst[i] = silu(a[i]) * a[i + ne0] for a contiguous
+// [2*ne0, ne1, ...] input. KX = number of dst elements, KY = ne0.
+// Bit-exact with the separate silu + mul path: the silu expression matches
+// silu.comp exactly and the multiply reads the same two values.
+void main() {
+    const uint i = gl_GlobalInvocationID.z * 262144 + gl_GlobalInvocationID.y * 512 + gl_GlobalInvocationID.x;
+
+    if (i >= p.KX) {
+        return;
+    }
+
+    const uint ne0 = p.KY;
+    const uint col = i / ne0;
+    const uint row = i % ne0;
+    const uint src = col * (2u * ne0) + row;
+
+    const float xi = float(data_a[src]);
+    const float sil = xi / (1.0f + exp(-xi));
+    data_d[i] = D_TYPE(sil * float(data_a[src + ne0]));
+}

@@ -583,6 +583,11 @@ extern "C" {
 
         GGML_OP_GLU,
 
+        // Fused MLP gating: out[i] = silu(a[i]) * a[i + ne0] for a contiguous
+        // [2*ne0, ne1, ...] input (VoxCPM2 fused gate+up projection). Bit-exact
+        // with separate silu+mul; single dispatch instead of two.
+        GGML_OP_SILU_MUL,
+
         GGML_OP_COUNT,
     };
 
@@ -1182,6 +1187,12 @@ extern "C" {
             struct ggml_tensor  * a);
 
     GGML_API struct ggml_tensor * ggml_silu(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * a);
+
+    // Fused silu(a[0:ne0]) * a[ne0:2*ne0] for contiguous 2-row-block input.
+    // Bit-exact with ggml_silu(a) then ggml_mul(gate_view, up_view).
+    GGML_API struct ggml_tensor * ggml_silu_mul(
             struct ggml_context * ctx,
             struct ggml_tensor  * a);
 
