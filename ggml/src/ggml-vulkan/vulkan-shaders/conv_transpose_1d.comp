@@ -23,35 +23,22 @@ layout (push_constant) uniform parameter {
     int32_t s0;
 } p;
 
-// Each thread computes `s0` consecutive outputs of one output channel, fully
-// independently (no shared memory, no barriers). Work is distributed over
-// (KL/s0 * Cout) threads instead of just Cout, which keeps the GPU busy for
-// small channel counts and avoids re-reading weights per L block.
-//
-// Transposed conv: y[o] = sum_{k: (o-k)%s0 == 0, 0 <= (o-k)/s0 < L}
-//                            sum_ci w[k, co, ci] * x[(o-k)/s0, ci]
-// The k loop steps by s0 because only those k align with an input sample.
+// One thread per output element (o, co). Full KL*Cout grid keeps all CUs busy
+// for every VAE shape; measured 2x faster than the per-thread s0-outputs
+// variant (build/barrierbench/convtbench2). Same summation order -> bit-identical.
 void main() {
     const uint32_t gid = gl_GlobalInvocationID.x;
-    const uint32_t per_co = (p.KL + uint32_t(p.s0) - 1) / uint32_t(p.s0); // threads per Cout
-    const uint32_t co = gid / per_co;
-    const uint32_t base = (gid % per_co) * uint32_t(p.s0);
-    if (co >= p.Cout) return;
-    if (base >= p.KL) return;
+    if (gid >= p.KL * p.Cout) return;
+    const uint32_t co = gid / p.KL;
+    const uint32_t o  = gid % p.KL;
 
-    for (uint32_t j = 0; j < uint32_t(p.s0); j++) {
-        const uint32_t o = base + j;
-        if (o >= p.KL) break;
-        D_TYPE y = 0.0;
-        for (uint32_t k = o % uint32_t(p.s0); k < p.K; k += uint32_t(p.s0)) {
-            const uint32_t t = (o - k) / uint32_t(p.s0);
-            if (t >= p.L) continue;
-            for (uint32_t ci = 0; ci < p.Cin; ci++) {
-                A_TYPE w = data_a[k + co * p.nb01 + ci * p.nb02];
-                B_TYPE x = data_b[t + ci * p.nb11];
-                y = fma(w, x, y);
-            }
+    float y = 0.0;
+    for (uint32_t k = o % uint32_t(p.s0); k < p.K; k += uint32_t(p.s0)) {
+        const uint32_t t = (o - k) / uint32_t(p.s0);
+        if (t >= p.L) continue;
+        for (uint32_t ci = 0; ci < p.Cin; ci++) {
+            y = fma(data_a[k + co * p.nb01 + ci * p.nb02], data_b[t + ci * p.nb11], y);
         }
-        data_d[o + co * p.nb1] = y;
     }
+    data_d[o + co * p.nb1] = y;
 }
