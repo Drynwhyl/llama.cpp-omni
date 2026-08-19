@@ -1,0 +1,77 @@
+#version 450
+
+// GEMM formulation of conv_transpose_1d (ported from ggml-cuda's
+// conv-transpose-1d-gemm approach): columns[L, K*Cout] = input[L, Cin] x
+// w^T[Cin, K*Cout], where w^T[ci, j] = kernel[j, ci] with j = k + K*co.
+// The kernel is stored [K, Cout, Cin] (j fastest, stride 1) so the weight
+// tile rows load contiguously, and the tile is reused across L (shared
+// memory). The col2im scatter runs in a separate kernel (col2im_1d.comp).
+//
+// Tile: 32 (L) x 64 (j) with 64-wide Cin blocks, 4x4 register micro-tile.
+
+layout (binding = 0) readonly buffer A {float data_a[];};   // kernel  [KCout, Cin]: w[j + ci*nb02]
+layout (binding = 1) readonly buffer B {float data_b[];};   // input   [L, Cin]:    x[t + ci*nb11]
+layout (binding = 2) writeonly buffer D {float data_d[];};  // columns [L, KCout]:  c[t + j*L]
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint L;       // m
+    uint KCout;   // n
+    uint Cin;     // k
+    uint nb02;    // kernel row stride (Cin stride), floats
+    uint nb11;    // input col stride (Cin stride), floats
+} p;
+
+shared float xs[32][64];
+shared float ws[64][64];
+
+void main() {
+    const uint lid = gl_LocalInvocationID.x;
+    const uint wgx = gl_WorkGroupID.x;
+    const uint wgy = gl_WorkGroupID.y;
+    const uint l0 = wgx * 32;
+    const uint j0 = wgy * 64;
+
+    const uint lr = 4 * (lid / 16);
+    const uint jc = 4 * (lid % 16);
+
+    float acc[16];
+    for (uint i = 0; i < 16; i++) acc[i] = 0.0;
+
+    const uint n_bk = (p.Cin + 63) / 64;
+    for (uint bk = 0; bk < n_bk; bk++) {
+        const uint ci0 = bk * 64;
+        for (uint i = lid; i < 2048; i += 128) {
+            const uint l = i / 64;
+            const uint c = i % 64;
+            if (l0 + l < p.L && ci0 + c < p.Cin) xs[l][c] = data_b[(l0 + l) + (ci0 + c) * p.nb11];
+            else xs[l][c] = 0.0;
+        }
+        for (uint i = lid; i < 4096; i += 128) {
+            const uint c = i / 64;
+            const uint j = i % 64;
+            if (j0 + j < p.KCout && ci0 + c < p.Cin) ws[c][j] = data_a[(j0 + j) + (ci0 + c) * p.nb02];
+            else ws[c][j] = 0.0;
+        }
+        barrier();
+        for (uint c = 0; c < 64; c++) {
+            for (uint a = 0; a < 4; a++) {
+                const float xv = xs[lr + a][c];
+                for (uint b = 0; b < 4; b++) {
+                    acc[a * 4 + b] = fma(xv, ws[c][jc + b], acc[a * 4 + b]);
+                }
+            }
+        }
+        barrier();
+    }
+
+    for (uint a = 0; a < 4; a++) {
+        const uint l = l0 + lr + a;
+        if (l >= p.L) continue;
+        for (uint b = 0; b < 4; b++) {
+            const uint j = j0 + jc + b;
+            if (j < p.KCout) data_d[l + j * p.L] = acc[a * 4 + b];
+        }
+    }
+}

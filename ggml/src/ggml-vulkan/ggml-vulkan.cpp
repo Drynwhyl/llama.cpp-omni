@@ -880,6 +880,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_im2col_3d_f32, pipeline_im2col_3d_f32_f16;
     vk_pipeline pipeline_timestep_embedding_f32;
     vk_pipeline pipeline_conv_transpose_1d_f32;
+    vk_pipeline pipeline_conv_transpose_1d_gemm_f32;
+    vk_pipeline pipeline_col2im_1d_f32;
     vk_pipeline pipeline_snake_f32;
     vk_pipeline pipeline_snake_f16;
     vk_pipeline pipeline_snake_bf16;
@@ -918,6 +920,7 @@ struct vk_device_struct {
 
     vk::Fence fence;
     vk_buffer sync_staging;
+    vk_buffer prealloc_convt_cols;
 
     ggml_backend_buffer_type buffer_type;
 
@@ -934,6 +937,7 @@ struct vk_device_struct {
         device.destroyFence(fence);
 
         ggml_vk_destroy_buffer(sync_staging);
+        ggml_vk_destroy_buffer(prealloc_convt_cols);
 
         compute_queue.cmd_pool.destroy(device);
         transfer_queue.cmd_pool.destroy(device);
@@ -1529,6 +1533,22 @@ struct vk_op_conv_transpose_1d_push_constants {
     uint32_t nb11;
     uint32_t nb1;
 
+    int32_t s0;
+};
+
+struct vk_op_conv_transpose_1d_gemm_push_constants {
+    uint32_t L;
+    uint32_t KCout;
+    uint32_t Cin;
+    uint32_t nb02;
+    uint32_t nb11;
+};
+
+struct vk_op_col2im_1d_push_constants {
+    uint32_t L;
+    uint32_t KL;
+    uint32_t Cout;
+    uint32_t K;
     int32_t s0;
 };
 
@@ -5308,6 +5328,8 @@ static void ggml_vk_load_shaders(vk_device& device) {
     ggml_vk_create_pipeline(device, device->pipeline_timestep_embedding_f32, "timestep_embedding_f32", timestep_embedding_f32_len, timestep_embedding_f32_data, "main", 2, sizeof(vk_op_timestep_embedding_push_constants), {256, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_conv_transpose_1d_f32, "conv_transpose_1d_f32", conv_transpose_1d_f32_len, conv_transpose_1d_f32_data, "main", 3, sizeof(vk_op_conv_transpose_1d_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_conv_transpose_1d_gemm_f32, "conv_transpose_1d_gemm_f32", conv_transpose_1d_gemm_f32_len, conv_transpose_1d_gemm_f32_data, "main", 3, sizeof(vk_op_conv_transpose_1d_gemm_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_col2im_1d_f32, "col2im_1d_f32", col2im_1d_f32_len, col2im_1d_f32_data, "main", 2, sizeof(vk_op_col2im_1d_push_constants), {1, 1, 1}, {}, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_snake_f32,  "snake_f32",  snake_f32_len,  snake_f32_data,  "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_snake_f16,  "snake_f16",  snake_f16_len,  snake_f16_data,  "main", 4, sizeof(vk_op_snake_push_constants), {256, 1, 1}, {}, 1);
@@ -12896,19 +12918,75 @@ static void ggml_vk_conv_transpose_1d(ggml_backend_vk_context * ctx, vk_context&
 
     const int32_t s0 = dst->op_params[0];
 
-    vk_op_conv_transpose_1d_push_constants p{};
-    p.Cout = static_cast<uint32_t>(ne01);
-    p.Cin = static_cast<uint32_t>(ne02);
-    p.K = static_cast<uint32_t>(ne00);
-    p.L = static_cast<uint32_t>(ne10);
-    p.KL = static_cast<uint32_t>(ne0);
-    p.nb01 = static_cast<uint32_t>(nb01 / nb00);
-    p.nb02 = static_cast<uint32_t>(nb02 / nb00);
-    p.nb11 = static_cast<uint32_t>(nb11 / nb10);
-    p.nb1 = static_cast<uint32_t>(nb1 / nb0);
-    p.s0 = static_cast<uint32_t>(s0);
+    const uint32_t K    = static_cast<uint32_t>(ne00);
+    const uint32_t Cout = static_cast<uint32_t>(ne01);
+    const uint32_t Cin  = static_cast<uint32_t>(ne02);
+    const uint32_t L    = static_cast<uint32_t>(ne10);
+    const uint32_t KL   = static_cast<uint32_t>(ne0);
 
-    ggml_vk_op_f32(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_CONV_TRANSPOSE_1D, std::move(p));
+    // GGML_VK_CONVT_GEMM=0: 1-thread-per-output (45b0455, hash-known).
+    // Default: CUDA-style GEMM+col2im into a dedicated columns buffer.
+    // Never touch prealloc_split_k — mid-graph destroy/recreate races in-flight matmuls.
+    const char * gemm_env = getenv("GGML_VK_CONVT_GEMM");
+    const bool use_gemm = !(gemm_env && gemm_env[0] == '0');
+    if (!use_gemm || Cin < 8 || Cout < 8 || L < 4) {
+        vk_op_conv_transpose_1d_push_constants p{};
+        p.Cout = Cout;
+        p.Cin = Cin;
+        p.K = K;
+        p.L = L;
+        p.KL = KL;
+        p.nb01 = static_cast<uint32_t>(nb01 / nb00);
+        p.nb02 = static_cast<uint32_t>(nb02 / nb00);
+        p.nb11 = static_cast<uint32_t>(nb11 / nb10);
+        p.nb1 = static_cast<uint32_t>(nb1 / nb0);
+        p.s0 = static_cast<uint32_t>(s0);
+        ggml_vk_op_f32(ctx, subctx, src0, src1, nullptr, nullptr, dst, GGML_OP_CONV_TRANSPOSE_1D, std::move(p));
+        return;
+    }
+
+    const size_t cols_sz = (size_t)L * K * Cout * sizeof(float);
+    static const size_t COLS_CAP = (size_t)256 * 1024 * 1024;
+    if (ctx->device->prealloc_convt_cols == nullptr) {
+        ctx->device->prealloc_convt_cols = ggml_vk_create_buffer_check(ctx->device, COLS_CAP, {vk::MemoryPropertyFlagBits::eDeviceLocal});
+    }
+    GGML_ASSERT(cols_sz <= COLS_CAP);
+
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_conv_transpose_1d_gemm_f32, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_col2im_1d_f32, 1);
+
+    vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, src0, true);
+    vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, src1, true);
+    vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst, true);
+    vk_subbuffer c_buf{ ctx->device->prealloc_convt_cols, 0, cols_sz };
+
+    vk_op_conv_transpose_1d_gemm_push_constants pc_g{};
+    pc_g.L = L;
+    pc_g.KCout = K * Cout;
+    pc_g.Cin = Cin;
+    pc_g.nb02 = static_cast<uint32_t>(nb02 / nb00);
+    pc_g.nb11 = static_cast<uint32_t>(nb11 / nb10);
+
+    const uint32_t tiles_l = (L + 31) / 32;
+    const uint32_t tiles_j = (K * Cout + 63) / 64;
+    // columns buffer is hidden from the graph allocator — barrier before
+    // overwrite (prior col2im / prior graph) and after col2im (next GEMM).
+    ggml_vk_sync_buffers(ctx, subctx);
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_conv_transpose_1d_gemm_f32,
+                              { w_buf, x_buf, c_buf }, pc_g, { tiles_l, tiles_j, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    vk_op_col2im_1d_push_constants pc_c{};
+    pc_c.L = L;
+    pc_c.KL = KL;
+    pc_c.Cout = Cout;
+    pc_c.K = K;
+    pc_c.s0 = static_cast<int32_t>(s0);
+
+    const uint32_t threads = KL * Cout;
+    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_col2im_1d_f32,
+                              { c_buf, d_buf }, pc_c, { (threads + 127) / 128, 1, 1 });
+    ggml_vk_sync_buffers(ctx, subctx);
 }
 
 // Dispatch the fused snake activation: y = x + sin^2(a * x) * inv_b.

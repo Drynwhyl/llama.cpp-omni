@@ -1,0 +1,33 @@
+#version 450
+
+// col2im scatter for the conv_transpose_1d GEMM formulation (CUDA
+// conv-transpose-1d-gemm): dst[o, co] = sum over k of columns[(o-k)/s0,
+// k + K*co], k in {o%s0, o%s0+s0, ...} < K. One thread per output element.
+
+layout (binding = 0) readonly buffer C {float data_c[];};   // columns [L, KCout]: c[t + j*L]
+layout (binding = 1) writeonly buffer D {float data_d[];};  // dst     [KL, Cout]
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint L;
+    uint KL;
+    uint Cout;
+    uint K;
+    int s0;
+} p;
+
+void main() {
+    const uint gid = gl_GlobalInvocationID.x;
+    if (gid >= p.KL * p.Cout) return;
+    const uint co = gid / p.KL;
+    const uint o  = gid % p.KL;
+
+    float y = 0.0;
+    for (uint k = o % p.s0; k < p.K; k += p.s0) {
+        const uint t = (o - k) / p.s0;
+        if (t >= p.L) continue;
+        y += data_c[t + (k + co * p.K) * p.L];
+    }
+    data_d[o + co * p.KL] = y;
+}
